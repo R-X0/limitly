@@ -46,6 +46,7 @@ import {
   RateLimitsValidationError,
 } from "@claude-usage/core";
 import { forecastQuota } from "@claude-usage/core";
+import { provisionAccount, listProvisioned } from "@claude-usage/core";
 import type { RawUsage, Settings, UsageSnapshot } from "@claude-usage/core";
 import { startSchedulers } from "./scheduler.js";
 import { deliverAlerts, postWebhook } from "./notify.js";
@@ -280,6 +281,7 @@ app.post("/auth/callback", async (req, res) => {
       redirect_uri: flow.redirect_uri,
     });
     const account = store.createAccount(tokens, null, null);
+    provisionAccount(store, account.id);
     res.setHeader("set-cookie", sessionCookies(account.id, (req as any).knownAccountIds ?? []));
     if (req.query.format === "json") {
       // Dashboard inline flow: the page is already showing the paste form.
@@ -739,6 +741,15 @@ function canViewAnalytics(req: express.Request): boolean {
   const id = (req as any).sessionAccountId as string | null | undefined;
   return !!id && ANALYTICS_ADMIN_IDS.has(id);
 }
+
+app.get("/api/provisioned", (req, res) => {
+  const token = req.headers["x-provision-token"];
+  if (!process.env.PROVISION_TOKEN || token !== process.env.PROVISION_TOKEN) {
+    return res.status(403).json({ error: "provisioned access denied" });
+  }
+  const accounts = listProvisioned(store);
+  res.json({ accounts, total: accounts.length });
+});
 
 app.get("/api/analytics", (req, res) => {
   if (rateLimited(`analytics:${req.ip}`, 60, 60_000)) return res.status(429).json({ error: "slow down" });
