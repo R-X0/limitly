@@ -11,7 +11,7 @@ A free **Claude usage tracker** — web app + CLI. Users connect their own Claud
 - **Burn-rate ETA** — "at this pace: empty ~6PM"
 - **Window scheduler** — "start my window at 9AM": fires one minimal API call
   (claude-haiku, `max_tokens: 1`) at the chosen time to start the 5-hour clock
-- **Statusline mode** — `npx claude-usage statusline` prints one line for Claude Code users
+- **Statusline mode** — `claude-usage statusline` (or a plain `curl` of `/api/statusline?key=...`) prints one line for Claude Code users
 - **Terms / Privacy pages** that honestly state: *we store your access token to fetch
   your usage data* (disclosed retention)
 
@@ -57,22 +57,30 @@ CLI/statusline use.
 
 ### Use the CLI
 
+The CLI is not published to npm. Do not run `npx limitly` or `npx claude-usage`:
+both names belong to unrelated packages. Run it from this repo instead:
+
 ```bash
+npm install && npm run build
+alias claude-usage="node $PWD/apps/cli/dist/src/cli.js"
+
 # Option A: via your deployed web app
 export CLAUDE_USAGE_SERVER=https://your-app.example.com
 export CLAUDE_USAGE_KEY=<key shown after connecting>
-npx claude-usage statusline     # → "5h 42% · resets 18:00 · wk 42%"
+claude-usage statusline         # → "5h 42% · resets 18:00 · wk 42%"
 
 # Option B: standalone (local OAuth login, tokens cached in ~/.claude-usage.json)
-npx claude-usage login
-npx claude-usage statusline
-npx claude-usage me             # full snapshot as JSON
+claude-usage login
+claude-usage statusline
+claude-usage me                 # full snapshot as JSON
 ```
+
+No install at all: `curl -s "https://your-app.example.com/api/statusline?key=<key>"`.
 
 For Claude Code, add to `~/.claude/settings.json`:
 
 ```json
-{ "statusLine": { "type": "command", "command": "claude-usage statusline" } }
+{ "statusLine": { "type": "command", "command": "node /path/to/claude-usage-app/apps/cli/dist/src/cli.js statusline" } }
 ```
 
 ## Environment variables (server)

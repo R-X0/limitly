@@ -173,7 +173,7 @@ function HeroMock() {
           <i />
           <i />
         </span>
-        <span className="mock-url">limitly.app/dashboard</span>
+        <span className="mock-url">limitly.io/dashboard</span>
         <span className="live-pill">
           <span className="live-dot" /> Live
         </span>
@@ -388,8 +388,11 @@ const FEATURES: Array<{ icon: React.ReactNode; title: string; body: string }> = 
   { icon: <IconBell />, title: "Reset alerts", body: "Pings at 50, 75 and 90%, and the moment your quota resets." },
 ];
 
+/** Works with no install: the key comes from Settings, CLI & statusline. */
+const STATUSLINE_CMD = 'curl -s "https://limitly.io/api/statusline?key=$LIMITLY_KEY"';
+
 const STATS: Array<{ value: string; label: string }> = [
-  { value: "30%", label: "Up to 30% more usage from the plan you already have" },
+  { value: "3", label: "alert levels (50, 75, 90%), plus a ping the moment you reset" },
   { value: "5h", label: "windows timed to your workday, not your first prompt" },
   { value: "1s", label: "live reset countdown, always one glance away" },
   { value: "$0", label: "to start. No card, no trial clock" },
@@ -401,7 +404,6 @@ const COMPARE: Array<{ row: string; cli: Cell; bar: Cell; us: Cell }> = [
   { row: "Burn-rate forecast", cli: "no", bar: "Some", us: "yes" },
   { row: "Use-it-or-lose-it nudges", cli: "no", bar: "no", us: "yes" },
   { row: "Window scheduler", cli: "no", bar: "no", us: "yes" },
-  { row: "Up to 30% more usage", cli: "no", bar: "no", us: "yes" },
   { row: "Runs in", cli: "Terminal", bar: "Mostly macOS", us: "Any browser + CLI" },
   { row: "Price", cli: "Free", bar: "Free to $9", us: "Free" },
 ];
@@ -414,8 +416,8 @@ function CompareCell({ v }: { v: Cell }) {
 
 const FAQ: Array<{ q: string; a: string }> = [
   {
-    q: "How does Limitly get me up to 30% more usage?",
-    a: "Plans lose capacity two ways: windows that reset with usage left, and windows that start at the wrong time. Limitly times your 5-hour windows to your workday, nudges you before unused capacity expires, and paces your burn rate, so more of the plan you pay for turns into actual work.",
+    q: "How does Limitly help me get more out of my plan?",
+    a: "Plans lose capacity two ways: windows that reset with usage left, and windows that start at the wrong time. Limitly times your 5-hour windows to your workday, nudges you before unused capacity expires, and paces your burn rate, so less of the plan you pay for expires unused. It does not raise your limits: the weekly cap still applies.",
   },
   {
     q: "Does tracking use my tokens?",
@@ -458,7 +460,7 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
         <div className="hero-bg" aria-hidden="true" />
         <div className="container hero-inner">
           <a className="eyebrow" href="#how">
-            <span className="eyebrow-tag">New</span> Up to 30% more usage from the same plan
+            <span className="eyebrow-tag">New</span> 5-hour windows timed to your workday
             <IconArrowRight size={14} />
           </a>
           <h1>Never hit the wall unexpectedly</h1>
@@ -469,10 +471,10 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
           <ConnectClaude
             onConnected={onConnected}
             secondary={
-              <div className="cmd-pill">
-                <span className="prompt">$</span> npx limitly
-                <CopyButton text="npx limitly" label="Copy" />
-              </div>
+              <a className="cmd-pill" href="#install">
+                <span className="prompt">$</span> Statusline for Claude Code
+                <IconArrowRight size={14} />
+              </a>
             }
           />
           <div className="hero-mock-wrap">
@@ -498,7 +500,6 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
           {STATS.map((s) => (
             <div key={s.value} className="stat">
               <div className="stat-value">
-                {s.value === "30%" && <IconPlus size={22} strokeWidth={2.5} />}
                 {s.value}
               </div>
               <p>{s.label}</p>
@@ -510,8 +511,8 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
       <section className="paper" id="how">
         <div className="container">
           <div className="section-head">
-            <span className="kicker">Get more usage</span>
-            <h2>Up to 30% more Claude from the plan you already pay for.</h2>
+            <span className="kicker">Time your windows</span>
+            <h2>Resets that land mid-day, not mid-flow.</h2>
             <p className="section-sub">
               Most plans don't run out. They leak: windows that open at the wrong time, and capacity that resets
               unused. Limitly plugs both.
@@ -554,7 +555,7 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
             <span className="kicker">Compare</span>
             <h2>Other trackers tell you where you are. Limitly gets you further.</h2>
             <p className="section-sub">
-              We studied 11 Claude usage trackers, from terminal reporters to menu-bar apps.
+              There are 40+ Claude usage trackers, from terminal reporters to menu-bar apps.
             </p>
           </div>
           <div className="compare" role="table">
@@ -602,7 +603,7 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
               <p className="price-note">All core tracking. No card required.</p>
               <ul>
                 <li><IconCheck size={16} /> 5-hour &amp; weekly limit management</li>
-                <li><IconCheck size={16} /> Up to 30% more usage</li>
+                <li><IconCheck size={16} /> Windows timed to your workday</li>
                 <li><IconCheck size={16} /> Use-it-or-lose-it nudges &amp; reset alerts</li>
                 <li><IconCheck size={16} /> Burn-rate ETA</li>
                 <li><IconCheck size={16} /> Window scheduler</li>
@@ -637,7 +638,10 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
           <div className="section-head">
             <span className="kicker">Install</span>
             <h2>One command. Ten seconds.</h2>
-            <p className="section-sub">Prefer the terminal? Run it straight from npm, nothing to install globally.</p>
+            <p className="section-sub">
+              Prefer the terminal? Connect once, then copy your personal command from Settings, CLI &amp; statusline.
+              Nothing to install.
+            </p>
           </div>
           <div className="terminal">
             <div className="terminal-bar">
@@ -647,11 +651,11 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
                 <i />
               </span>
               <span className="terminal-title">zsh</span>
-              <CopyButton text="npx limitly" />
+              <CopyButton text={STATUSLINE_CMD} />
             </div>
             <pre>
               <code>
-                <span className="prompt">$</span> npx limitly
+                <span className="prompt">$</span> {STATUSLINE_CMD}
                 {"\n"}
                 <span className="term-dim">5h </span>
                 <span className="term-warn">73%</span>

@@ -598,7 +598,7 @@ app.post("/api/poll", async (req, res) => {
   }
 });
 
-// One-line output for `npx claude-usage statusline` (plain text).
+// One-line output for the statusline (plain text): `curl -s "$BASE_URL/api/statusline?key=..."` or the repo CLI.
 app.get("/api/statusline", async (req, res) => {
   const account = currentAccount(req, true);
   if (!account) return res.status(401).send("not connected");
