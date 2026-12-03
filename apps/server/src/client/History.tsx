@@ -119,8 +119,8 @@ export function HistoryPage({ tz }: { tz: string }) {
             <div className="suggest">
               <IconAlert size={18} />
               <div>
-                <b>{pct(s.unusedShare)} of your window capacity expired unused.</b> Autopilot plans your windows around
-                your workday for up to {Math.round(Math.max(s.autopilotGain, 0.3) * 100)}% more usage from the same plan.
+                <b>{pct(s.unusedShare)} of your window capacity expired unused.</b> Autopilot starts your windows so resets land
+                during your workday, not mid-flow. It does not raise your limits: the weekly cap still applies.
               </div>
               <Link to="/autopilot" className="btn btn-ghost">
                 Open autopilot <IconArrowRight size={15} />
