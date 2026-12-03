@@ -360,7 +360,11 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
               </div>
             </>
           ) : (
-            <p className="empty">No usage data yet. The first poll runs shortly.</p>
+            <p className="empty">
+              {me.source === "local"
+                ? "No usage yet. Send Claude Code a message on the machine running the local agent."
+                : "No usage data yet. The first poll runs shortly."}
+            </p>
           )}
         </section>
 
@@ -389,7 +393,7 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
               )}
             </>
           ) : (
-            <p className="empty">Waiting for the first poll.</p>
+            <p className="empty">{me.source === "local" ? "Waiting for your local agent." : "Waiting for the first poll."}</p>
           )}
         </section>
 
@@ -414,7 +418,12 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
             </h2>
             <span className={"mode-pill mode-" + (ap?.mode ?? "off")}>{MODE_LABEL[ap?.mode ?? "off"]}</span>
           </div>
-          {ap && ap.mode !== "off" ? (
+          {me.source === "local" ? (
+            <p className="muted small">
+              This account uses the local agent, so Limitly holds no Claude login and can't open windows for you
+              from the server. Usage still updates from your machine.
+            </p>
+          ) : ap && ap.mode !== "off" ? (
             <div className="ap-summary">
               <div>
                 <span className="muted small">Next window opens</span>
@@ -434,6 +443,7 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
               instead of mid-flow.
             </p>
           )}
+          {me.source !== "local" && (
           <div className="card-actions">
             <Link to="/autopilot" className="btn btn-primary">
               {ap?.mode === "off" ? "Set up autopilot" : "Manage"}
@@ -442,6 +452,7 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
               {busy === "start" ? "Starting…" : "Start a window now"}
             </button>
           </div>
+          )}
         </section>
       </div>
 

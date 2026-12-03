@@ -191,3 +191,64 @@ export function detectReset(prev: UsageSnapshot | null, next: UsageSnapshot): bo
   // A new window started and the old one had usage: quota reset.
   return prev.fiveHour.used > 0;
 }
+
+/**
+ * Rate limits as Claude Code hands them to a statusLine command on stdin
+ * (https://code.claude.com/docs/en/statusline): percentages 0-100 and reset
+ * times as Unix epoch seconds. Each window may be absent.
+ */
+export interface LocalRateLimits {
+  five_hour?: { used_percentage?: unknown; resets_at?: unknown } | null;
+  seven_day?: { used_percentage?: unknown; resets_at?: unknown } | null;
+}
+
+export class RateLimitsValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RateLimitsValidationError";
+  }
+}
+
+const MAX_FUTURE_MS = 8 * 24 * 3_600_000;
+
+function localWindow(
+  w: { used_percentage?: unknown; resets_at?: unknown } | null | undefined,
+  name: string,
+  lengthMs: number,
+  now: Date
+): UsageWindow | null {
+  if (w === undefined || w === null) return null;
+  if (typeof w !== "object") throw new RateLimitsValidationError(`${name} must be an object`);
+  const pct = w.used_percentage;
+  const resets = w.resets_at;
+  if (typeof pct !== "number" || !Number.isFinite(pct) || pct < 0 || pct > 1000) {
+    throw new RateLimitsValidationError(`${name}.used_percentage must be a number from 0 to 100`);
+  }
+  if (typeof resets !== "number" || !Number.isFinite(resets)) {
+    throw new RateLimitsValidationError(`${name}.resets_at must be Unix epoch seconds`);
+  }
+  const resetsMs = resets * 1000;
+  if (resetsMs < now.getTime() - lengthMs || resetsMs > now.getTime() + MAX_FUTURE_MS) {
+    throw new RateLimitsValidationError(`${name}.resets_at is out of range`);
+  }
+  // Percent-only data: express it as count/limit out of 100 so the normal
+  // snapshot math (meters, burn-rate ETA, history) works unchanged.
+  return { started_at: new Date(resetsMs - lengthMs).toISOString(), count: Math.min(pct, 100), limit: 100 };
+}
+
+/**
+ * Convert a local agent's `rate_limits` into the RawUsage shape the store
+ * already understands. Throws RateLimitsValidationError on malformed input,
+ * and when neither window is present.
+ */
+export function rawFromRateLimits(rl: LocalRateLimits, now: Date = new Date()): RawUsage {
+  if (!rl || typeof rl !== "object") throw new RateLimitsValidationError("rate_limits must be an object");
+  const five = localWindow(rl.five_hour, "five_hour", FIVE_HOURS_MS, now);
+  const week = localWindow(rl.seven_day, "seven_day", WEEK_MS, now);
+  if (!five && !week) throw new RateLimitsValidationError("rate_limits has neither five_hour nor seven_day");
+  return {
+    five_hour_windows: five ? [five] : [],
+    ...(week ? { weekly: { current: week } } : {}),
+    source: "local",
+  };
+}

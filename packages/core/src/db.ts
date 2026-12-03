@@ -22,7 +22,17 @@ export interface Account {
   window_schedule_hour: number | null; // local hour (0-23) to fire the window-start ping
   window_fired_for: string | null; // date the ping last fired for
   created_at: string;
+  /**
+   * "oauth": the server holds the user's Claude tokens and polls usage.
+   * "local": no Claude credentials on the server; the user's own machine
+   * pushes rate-limit percentages with `ingest_key`.
+   */
+  source: AccountSource;
+  /** Write-only key the local agent uses to push usage (local accounts only). */
+  ingest_key: string | null;
 }
+
+export type AccountSource = "oauth" | "local";
 
 export interface SnapshotRow {
   account_id: string;
@@ -78,6 +88,14 @@ export interface AnalyticsSummary {
 export interface StoreOptions {
   /** 32-byte AES key for tokens at rest. Defaults to resolveEncryptionKey(path). */
   encryptionKey?: Buffer;
+}
+
+/** Thrown when server-side Claude access is requested for a local-agent account. */
+export class LocalAccountError extends Error {
+  constructor() {
+    super("this account uses the local agent; the server holds no Claude token for it");
+    this.name = "LocalAccountError";
+  }
 }
 
 export class Store {
@@ -145,7 +163,16 @@ export class Store {
     `);
     this.migrateNotificationColumns();
     this.migrateAutopilotColumns();
+    this.migrateAccountSource();
     this.migratePlaintextTokens();
+  }
+
+  /** v3: local-agent accounts (no Claude tokens on the server) and their ingest key. */
+  private migrateAccountSource(): void {
+    const cols = (this.db.prepare("PRAGMA table_info(accounts)").all() as { name: string }[]).map((c) => c.name);
+    if (!cols.includes("source")) this.db.exec("ALTER TABLE accounts ADD COLUMN source TEXT NOT NULL DEFAULT 'oauth'");
+    if (!cols.includes("ingest_key")) this.db.exec("ALTER TABLE accounts ADD COLUMN ingest_key TEXT");
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_ingest_key ON accounts (ingest_key) WHERE ingest_key IS NOT NULL");
   }
 
   /** v2: autopilot runs track retry attempts and last update (failed slots are retried). */
@@ -213,6 +240,34 @@ export class Store {
     return this.getAccount(id)!;
   }
 
+  /**
+   * An account whose usage is pushed by the user's own machine. It holds no
+   * Claude credentials (the token columns store an encrypted empty string).
+   */
+  createLocalAccount(displayName: string | null): Account {
+    const id = randomBytes(8).toString("hex");
+    this.db
+      .prepare(
+        `INSERT INTO accounts (id, org_id, display_name, access_token, refresh_token, access_token_expires_at, api_key, source, ingest_key)
+         VALUES (?, NULL, ?, ?, ?, NULL, ?, 'local', ?)`
+      )
+      .run(id, displayName, this.enc(""), this.enc(""), randomBytes(24).toString("hex"), `lik_${randomBytes(24).toString("hex")}`);
+    return this.getAccount(id)!;
+  }
+
+  getAccountByIngestKey(ingestKey: string): Account | null {
+    if (!ingestKey) return null;
+    return this.decryptRow(
+      this.db.prepare("SELECT * FROM accounts WHERE ingest_key = ? AND source = 'local'").get(ingestKey) as Account | undefined
+    );
+  }
+
+  rotateIngestKey(accountId: string): string {
+    const key = `lik_${randomBytes(24).toString("hex")}`;
+    this.db.prepare("UPDATE accounts SET ingest_key = ? WHERE id = ? AND source = 'local'").run(key, accountId);
+    return key;
+  }
+
   getAccount(id: string): Account | null {
     return this.decryptRow(this.db.prepare("SELECT * FROM accounts WHERE id = ?").get(id) as Account | undefined);
   }
@@ -222,8 +277,11 @@ export class Store {
   }
 
   /** Ids only: lets background jobs load (and decrypt) one account at a time, isolating failures. */
-  listAccountIds(): string[] {
-    return (this.db.prepare("SELECT id FROM accounts ORDER BY created_at").all() as { id: string }[]).map((r) => r.id);
+  listAccountIds(source?: AccountSource): string[] {
+    const rows = source
+      ? this.db.prepare("SELECT id FROM accounts WHERE source = ? ORDER BY created_at").all(source)
+      : this.db.prepare("SELECT id FROM accounts ORDER BY created_at").all();
+    return (rows as { id: string }[]).map((r) => r.id);
   }
 
   listAccounts(): Account[] {
@@ -253,6 +311,7 @@ export class Store {
   async getValidAccessToken(account: Account, fetchImpl?: typeof fetch): Promise<string> {
     // Re-read: a concurrent refresh may already have rotated this account's tokens.
     account = this.getAccount(account.id) ?? account;
+    if (account.source === "local") throw new LocalAccountError();
     const expired =
       account.access_token_expires_at !== null &&
       new Date(account.access_token_expires_at).getTime() - Date.now() < 60_000;
@@ -266,6 +325,7 @@ export class Store {
    * rotated pair atomically and returns the new access token.
    */
   async forceRefreshToken(account: Account, fetchImpl?: typeof fetch): Promise<string> {
+    if (account.source === "local") throw new LocalAccountError();
     // Single-flight per account: refresh tokens are single-use, so two
     // concurrent refreshes would make the loser fail with invalid_grant.
     const inflight = this.refreshing.get(account.id);
@@ -605,7 +665,7 @@ export class Store {
     const today = now.toISOString().slice(0, 10);
     const acct = this.db
       .prepare(
-        "SELECT * FROM accounts WHERE window_schedule_hour = ? AND (window_fired_for IS NULL OR window_fired_for != ?)"
+        "SELECT * FROM accounts WHERE source = 'oauth' AND window_schedule_hour = ? AND (window_fired_for IS NULL OR window_fired_for != ?)"
       )
       .get(hour, today) as Account | undefined;
     return this.decryptRow(acct);

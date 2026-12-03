@@ -40,6 +40,8 @@ export type AutopilotMode = "off" | "fixed" | "autopilot";
 
 export interface Me {
   connected: boolean;
+  /** "local": usage comes from the user's own machine; the server holds no Claude token. */
+  source?: "oauth" | "local";
   display_name?: string | null;
   window_schedule_hour: number | null;
   snapshot: Snapshot | null;
@@ -129,6 +131,17 @@ export interface AccountInfo {
   created_at: string;
   api_key: string;
   statusline_url: string;
+  source?: "oauth" | "local";
+  /** Local-agent accounts only. */
+  ingest_key?: string;
+  agent_url?: string;
+  setup_command?: string;
+}
+
+export interface LocalSetup {
+  ingest_key: string;
+  agent_url: string;
+  setup_command: string;
 }
 
 export class ApiError extends Error {
@@ -172,6 +185,8 @@ export const api = {
   markRead: () => request<{ ok: boolean }>("POST", "/api/notifications/read"),
   account: () => request<AccountInfo>("GET", "/api/account"),
   rotateKey: () => request<{ api_key: string }>("POST", "/api/account/rotate-key"),
+  createLocalAccount: () => request<LocalSetup & { ok: boolean }>("POST", "/api/local/accounts"),
+  rotateIngestKey: () => request<LocalSetup & { ok: boolean }>("POST", "/api/account/rotate-ingest-key"),
   deleteAccount: () => request<{ ok: boolean; switched_to: string | null }>("DELETE", "/api/account"),
   accounts: () =>
     request<{ accounts: Array<{ id: string; display_name: string | null; connected_at: string; current: boolean }> }>(

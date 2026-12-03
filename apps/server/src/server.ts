@@ -42,6 +42,8 @@ import {
   LOOKBACK_OPTIONS,
   fmtMinuteOfDay,
   headroomPercent,
+  rawFromRateLimits,
+  RateLimitsValidationError,
 } from "@claude-usage/core";
 import type { RawUsage, Settings, UsageSnapshot } from "@claude-usage/core";
 import { startSchedulers } from "./scheduler.js";
@@ -360,6 +362,7 @@ app.get("/api/me", (req, res) => {
   const runs = store.listAutopilotRuns(account.id, 1);
   res.json({
     connected: true,
+    source: account.source,
     display_name: account.display_name,
     window_schedule_hour: settings.autopilot.mode === "fixed" ? settings.autopilot.fixedHour : null,
     snapshot: snapshot ? { ...snapshot, useItOrLoseIt: useItOrLoseIt(snapshot, settings, now) } : null,
@@ -459,6 +462,9 @@ app.post("/api/autopilot/start-now", async (req, res) => {
   if (rateLimited(`start:${account.id}`, 1, 60_000)) {
     return res.status(429).json({ ok: false, error: "a window was just started; wait a minute" });
   }
+  if (account.source === "local") {
+    return res.status(409).json({ ok: false, error: "Starting a window from the server needs Claude access, which local-agent accounts don't share." });
+  }
   const key = `manual:${new Date().toISOString()}`;
   try {
     const token = await store.getValidAccessToken(account);
@@ -525,11 +531,77 @@ app.get("/api/account", (req, res) => {
   if (!account) return;
   res.json({
     id: account.id,
+    source: account.source,
     display_name: account.display_name,
     created_at: account.created_at,
     api_key: account.api_key,
     statusline_url: `${BASE_URL}/api/statusline?key=${account.api_key}`,
+    ...(account.source === "local" && account.ingest_key ? localSetup(account.ingest_key) : {}),
   });
+});
+
+// ---- local agent (no Claude credentials on the server) ----
+/** The commands a user runs once to point their own Claude Code at this server. */
+function localSetup(ingestKey: string) {
+  const agentUrl = `${BASE_URL}/limitly-agent.mjs`;
+  return {
+    ingest_key: ingestKey,
+    agent_url: agentUrl,
+    setup_command:
+      `mkdir -p ~/.claude && curl -fsSL ${agentUrl} -o ~/.claude/limitly-agent.mjs && ` +
+      `node ~/.claude/limitly-agent.mjs setup ${ingestKey} --server ${BASE_URL} --install`,
+  };
+}
+
+/** Create an account that the user's own machine feeds; nothing to authorize with Claude. */
+app.post("/api/local/accounts", (req, res) => {
+  if (rateLimited(`local-create:${req.ip}`, 5, 3_600_000)) {
+    return res.status(429).json({ error: "too many accounts created from this network; try again later" });
+  }
+  const account = store.createLocalAccount(null);
+  res.setHeader("set-cookie", sessionCookies(account.id, (req as any).knownAccountIds ?? []));
+  res.status(201).json({ ok: true, account_id: account.id, ...localSetup(account.ingest_key!) });
+});
+
+app.post("/api/account/rotate-ingest-key", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  if (account.source !== "local") return res.status(409).json({ error: "only local-agent accounts have an ingest key" });
+  res.json({ ok: true, ...localSetup(store.rotateIngestKey(account.id)) });
+});
+
+/**
+ * The local agent posts the `rate_limits` object Claude Code gives its
+ * statusline (or the whole statusline JSON). Auth: `Authorization: Bearer lik_...`.
+ * The key can only add usage readings; it cannot read anything back.
+ */
+const INGEST_MIN_INTERVAL_MS = 20_000;
+app.post("/api/ingest", async (req, res) => {
+  const auth = String(req.headers.authorization ?? "");
+  const key = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const account = key ? store.getAccountByIngestKey(key) : null;
+  if (!account) return res.status(401).json({ error: "unknown ingest key" });
+  let raw;
+  try {
+    raw = rawFromRateLimits(req.body?.rate_limits ?? null);
+  } catch (err) {
+    if (err instanceof RateLimitsValidationError) return res.status(400).json({ error: err.message });
+    throw err;
+  }
+  // Throttle after validation, so a malformed request never uses up the slot.
+  if (rateLimited(`ingest:${account.id}`, 1, INGEST_MIN_INTERVAL_MS)) {
+    return res.status(202).json({ ok: true, skipped: "too soon; readings are kept at most every 20 seconds" });
+  }
+  const prev = store.latestSnapshot(account.id);
+  const snapshot = store.saveRaw(account.id, raw);
+  const settings = store.getSettings(account.id);
+  try {
+    await deliverAlerts(store, account.id, settings, evaluateAlerts(prev, snapshot, settings));
+  } catch (err) {
+    console.error(`[alerts] ${account.id}:`, String(err));
+  }
+  accountHealth.set(account.id, { lastError: null, lastSuccessAt: snapshot.fetchedAt });
+  res.json({ ok: true });
 });
 
 app.post("/api/account/rotate-key", (req, res) => {
@@ -590,6 +662,9 @@ app.post("/api/window-schedule", (req, res) => {
 app.post("/api/poll", async (req, res) => {
   const account = currentAccount(req);
   if (!account) return res.status(401).json({ error: "not connected" });
+  if (account.source === "local") {
+    return res.json({ ok: true, snapshot: store.latestSnapshot(account.id), local: true });
+  }
   try {
     const snapshot = await pollAccount(store, account.id);
     res.json({ ok: true, snapshot });
@@ -660,6 +735,7 @@ app.get("/privacy", (_req, res) =>
     `<html><body style="font-family:system-ui;max-width:60ch;margin:2rem auto">
       <h1>Privacy Policy</h1>
       <p><strong>What we store:</strong> your OAuth access token, refresh token, account id, and the usage snapshots we fetch for you. Tokens are encrypted at rest (AES-256-GCM) with a key kept outside the database.</p>
+      <p><strong>Local agent:</strong> if you connect with the local agent instead, we store no Claude credentials at all. The agent runs on your machine and sends only your 5-hour and weekly usage percentages and their reset times, authenticated with a key that can add readings but not read anything back.</p>
       <p><strong>Why:</strong> we store your access token to fetch your usage data (every few minutes) so your dashboard stays current. Refresh tokens are required to keep access without re-login.</p>
       <p><strong>Retention:</strong> usage snapshots are kept for the period you choose in Settings (180 days by default, or forever). Deleting your account from Settings removes all tokens, snapshots, alerts and autopilot history immediately.</p>
       <p><strong>Site analytics:</strong> when you load a page we log the time, the page path, the referring site, your browser's user-agent string, a random session id (a cookie that ends when you close the browser) and, if you are signed in, your account id. We do not store IP addresses. Page views are deleted after 90 days.</p>
@@ -693,6 +769,8 @@ export function getAccountHealth(accountId: string): AccountHealth {
 export async function pollAccount(store: Store, accountId: string) {
   const account = store.getAccount(accountId);
   if (!account) return null;
+  // Local-agent accounts are fed by the user's machine; there is nothing to poll.
+  if (account.source === "local") return store.latestSnapshot(accountId);
   const health = getAccountHealth(accountId);
   try {
     const accessToken = await store.getValidAccessToken(account);

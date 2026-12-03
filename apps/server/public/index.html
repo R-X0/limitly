@@ -222,6 +222,9 @@
         border: 1px solid var(--border-2); border-radius: 12px; background: rgba(30, 29, 27, 0.85);
         font-family: var(--mono); font-size: 14px; color: var(--fg);
       }
+      .cmd-pill.local-cmd { display: flex; height: auto; align-items: flex-start; padding: 10px 8px 10px 14px; font-size: 12.5px; }
+      .cmd-pill.local-cmd code { flex: 1; min-width: 0; word-break: break-all; line-height: 1.5; color: var(--fg-2); }
+      .cmd-pill.local-cmd .copy-btn { flex: none; }
       .prompt { color: var(--clay); user-select: none; }
       .copy-btn {
         display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;

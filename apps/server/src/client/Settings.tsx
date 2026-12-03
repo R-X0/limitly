@@ -397,6 +397,14 @@ function CliSection({ account, setAccount }: { account: AccountInfo | null; setA
     });
     toast("New key generated");
   };
+  const rotateIngest = async () => {
+    if (!window.confirm("Rotate your local agent key? Rerun the setup command afterwards on each machine.")) return;
+    const r = await api.rotateIngestKey();
+    setAccount({ ...account, ingest_key: r.ingest_key, setup_command: r.setup_command });
+    toast("New agent key generated");
+  };
+  const setup = account.setup_command ?? "";
+  const maskedSetup = account.ingest_key ? setup.replace(account.ingest_key, `${account.ingest_key.slice(0, 8)}…`) : setup;
   return (
     <section className="card" id="cli">
       <div className="card-head">
@@ -404,6 +412,28 @@ function CliSection({ account, setAccount }: { account: AccountInfo | null; setA
           <IconTerminal size={16} /> CLI &amp; statusline
         </h2>
       </div>
+      {account.source === "local" && setup && (
+        <div className="field">
+          <span className="field-label">Local agent setup</span>
+          <span className="field-hint">
+            Run once on each machine where you use Claude Code. It sends only your usage percentages; your Claude login
+            never leaves the machine.
+          </span>
+          <div className="code-line">
+            <IconCode size={15} />
+            <code>{reveal ? setup : maskedSetup}</code>
+            <button className="copy-btn" onClick={() => copy("setup", setup)}>
+              {copied === "setup" ? <IconCheck size={15} /> : <IconCopy size={15} />}
+              <span>{copied === "setup" ? "Copied" : "Copy"}</span>
+            </button>
+          </div>
+          <div className="field-row">
+            <button className="btn btn-ghost" onClick={rotateIngest}>
+              Rotate agent key
+            </button>
+          </div>
+        </div>
+      )}
       <div className="field">
         <span className="field-label">Your CLI key</span>
         <div className="field-row">

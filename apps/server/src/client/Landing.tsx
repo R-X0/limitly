@@ -38,6 +38,19 @@ export function ConnectClaude({
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [local, setLocal] = useState<{ setup_command: string } | null>(null);
+
+  const startLocal = async () => {
+    setError(null);
+    try {
+      const res = await fetch("/api/local/accounts", { method: "POST", headers: { "content-type": "application/json" } });
+      const data = (await res.json()) as { setup_command?: string; error?: string };
+      if (!res.ok || !data.setup_command) throw new Error(data.error ?? `failed (${res.status})`);
+      setLocal({ setup_command: data.setup_command });
+    } catch (err) {
+      setError(String(err instanceof Error ? err.message : err));
+    }
+  };
 
   const start = async () => {
     setError(null);
@@ -71,6 +84,33 @@ export function ConnectClaude({
     }
   };
 
+  if (local) {
+    return (
+      <div className="paste-form">
+        <div className="paste-step">
+          <span className="step-num">1</span>
+          <p>
+            Run this once in a terminal on the machine where you use Claude Code. It installs a small statusline
+            script that sends only your usage percentages, never your Claude login.
+          </p>
+        </div>
+        <div className="cmd-pill local-cmd">
+          <span className="prompt">$</span> <code>{local.setup_command}</code>
+          <CopyButton text={local.setup_command} label="Copy" />
+        </div>
+        <div className="paste-step">
+          <span className="step-num">2</span>
+          <p>Send Claude Code any message. Your dashboard fills in after its reply.</p>
+        </div>
+        <button className="btn btn-primary" onClick={onConnected}>
+          Open my dashboard
+          <IconArrowRight size={16} />
+        </button>
+        <p className="fineprint">The command is also in Settings, CLI &amp; statusline, any time you need it.</p>
+      </div>
+    );
+  }
+
   if (state === null) {
     return (
       <div className="connect">
@@ -85,6 +125,13 @@ export function ConnectClaude({
         <p className="fineprint">
           Opens Claude's authorization page in a new tab, the same OAuth flow as <code>claude /login</code>. We store
           your access token only to fetch your usage. <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a>
+        </p>
+        <p className="fineprint">
+          Rather not share your Claude login?{" "}
+          <button type="button" className="link-btn" onClick={startLocal}>
+            Use the local agent
+          </button>{" "}
+          instead: it reads the usage Claude Code already shows you and sends only the percentages.
         </p>
       </div>
     );

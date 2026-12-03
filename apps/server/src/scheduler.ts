@@ -86,7 +86,7 @@ export function startSchedulers(
     if (polling) return;
     polling = true;
     try {
-      for (const id of store.listAccountIds()) {
+      for (const id of store.listAccountIds("oauth")) {
         try {
           await pollAccountOnce(id);
         } catch (err) {
@@ -110,7 +110,7 @@ export function startSchedulers(
     autopiloting = true;
     const now = new Date();
     try {
-      for (const id of store.listAccountIds()) {
+      for (const id of store.listAccountIds("oauth")) {
         try {
           await runAutopilotFor(store, id, now, pollAccount);
         } catch (err) {
