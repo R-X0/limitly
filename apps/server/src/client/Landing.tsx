@@ -119,7 +119,6 @@ export function ConnectClaude({
             Connect Claude
             <IconArrowRight size={18} />
           </button>
-          {secondary}
         </div>
         {error && <p className="error">{error}</p>}
         <p className="fineprint">
@@ -508,15 +507,7 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
             The battery percentage for your Claude tokens. Limitly manages your 5-hour windows so unused capacity
             stops expiring.
           </p>
-          <ConnectClaude
-            onConnected={onConnected}
-            secondary={
-              <a className="cmd-pill" href="#install">
-                <span className="prompt">$</span> Statusline for Claude Code
-                <IconArrowRight size={14} />
-              </a>
-            }
-          />
+          <ConnectClaude onConnected={onConnected} />
           <div className="hero-mock-wrap">
             <div className="hero-glow" aria-hidden="true" />
             <HeroMock />
