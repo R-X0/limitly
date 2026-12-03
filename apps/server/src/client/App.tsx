@@ -1,0 +1,458 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Landing, ConnectClaude } from "./Landing.js";
+import {
+  IconAlert,
+  IconBell,
+  IconCalendar,
+  IconCalendarClock,
+  IconClock,
+  IconFlame,
+  IconGauge,
+  IconLogOut,
+  IconSparkle,
+  Logo,
+} from "./icons.js";
+import {
+  Meter,
+  ModelStack,
+  Toaster,
+  fmtDuration,
+  fmtClockTz,
+  fmtDayTz,
+  modelColor,
+  modelLabel,
+  sqlTime,
+  toast,
+  toneFor,
+  useNow,
+} from "./ui.js";
+import { api, browserTimezone } from "./api.js";
+import type { Me, WindowStat } from "./api.js";
+import { Link, useRoute } from "./router.js";
+import type { Route } from "./router.js";
+import { AutopilotPage } from "./Autopilot.js";
+import { HistoryPage } from "./History.js";
+import { SettingsPage } from "./Settings.js";
+import { AlertsPage } from "./Alerts.js";
+
+function pctText(pct: number | null): string {
+  return pct === null ? "–" : String(Math.round(pct * 100));
+}
+
+/** Live countdown to `resetsAt`, falling back to the server's minute estimate. */
+function ResetCountdown({ stat, fetchedAt }: { stat: WindowStat; fetchedAt: string }) {
+  const now = useNow(1000);
+  const target = Date.parse(stat.resetsAt);
+  const ms = Number.isFinite(target) ? target - now : Date.parse(fetchedAt) + stat.minutesToReset * 60_000 - now;
+  return <b className="tabular">{fmtDuration(ms)}</b>;
+}
+
+export function App(): React.ReactElement {
+  const [me, setMe] = useState<Me | null>(null);
+  const route = useRoute();
+
+  const load = useCallback(async () => {
+    try {
+      setMe(await api.me());
+    } catch {
+      setMe({ connected: false, window_schedule_hour: null, snapshot: null, notifications: [] });
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 60_000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  // First visit: adopt the browser's timezone so schedules and alerts use local time.
+  const tzChecked = useRef(false);
+  useEffect(() => {
+    if (!me?.connected || tzChecked.current) return;
+    tzChecked.current = true;
+    const flag = "limitly.tz-set";
+    let done = false;
+    try {
+      done = localStorage.getItem(flag) === "1";
+    } catch {
+      /* storage unavailable */
+    }
+    const tz = browserTimezone();
+    if (!done && me.timezone === "UTC" && tz !== "UTC") {
+      api
+        .saveSettings({ timezone: tz })
+        .then(() => {
+          toast(`Timezone set to ${tz}`);
+          load();
+        })
+        .catch(() => undefined);
+    }
+    try {
+      localStorage.setItem(flag, "1");
+    } catch {
+      /* ignore */
+    }
+  }, [me, load]);
+
+  if (me === null) {
+    return (
+      <div className="boot">
+        <Logo size={28} />
+        <span className="boot-bar" />
+      </div>
+    );
+  }
+
+  if (!me.connected) {
+    // Root route for anonymous visitors: marketing landing page. Connecting
+    // from it swaps straight into the dashboard (no page navigation).
+    return <Landing onConnected={load} />;
+  }
+
+  const tz = me.timezone ?? browserTimezone();
+  return (
+    <div className="dash">
+      <Toaster />
+      <AppHeader me={me} route={route} onAccountsChanged={load} />
+      <main className="dash-main">
+        {route === "/" && <Overview me={me} tz={tz} reload={load} />}
+        {route === "/autopilot" && <AutopilotPage onChange={load} />}
+        {route === "/history" && <HistoryPage tz={tz} />}
+        {route === "/alerts" && <AlertsPage tz={tz} onRead={load} />}
+        {route === "/settings" && <SettingsPage onChange={load} />}
+      </main>
+    </div>
+  );
+}
+
+/* ---------- header: nav, unread badge, account switcher ---------- */
+
+const NAV: Array<{ to: Route; label: string }> = [
+  { to: "/", label: "Overview" },
+  { to: "/autopilot", label: "Autopilot" },
+  { to: "/history", label: "History" },
+  { to: "/settings", label: "Settings" },
+];
+
+function AppHeader({ me, route, onAccountsChanged }: { me: Me; route: Route; onAccountsChanged: () => void }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [accounts, setAccounts] = useState<Array<{ id: string; display_name: string | null; current: boolean }>>([]);
+  const [adding, setAdding] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    api.accounts().then((r) => setAccounts(r.accounts)).catch(() => undefined);
+    const close = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+        setAdding(false);
+      }
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [menuOpen]);
+
+  const name = me.display_name || "your Claude account";
+  return (
+    <header className="dash-header">
+      <div className="dash-header-inner">
+        <Link to="/" className="brand">
+          <Logo /> Limitly
+        </Link>
+        <nav className="dash-tabs" aria-label="Sections">
+          {NAV.map((n) => (
+            <Link key={n.to} to={n.to} className={"dash-tab" + (route === n.to ? " active" : "")}>
+              {n.label}
+            </Link>
+          ))}
+        </nav>
+        <div className="dash-actions">
+          <Link to="/alerts" className={"icon-btn" + (route === "/alerts" ? " active" : "")}>
+            <IconBell size={17} />
+            {(me.unread ?? 0) > 0 && <span className="badge">{Math.min(99, me.unread ?? 0)}</span>}
+            <span className="sr-only">Alerts</span>
+          </Link>
+          <div className="acct" ref={menuRef}>
+            <button
+              type="button"
+              className="chip chip-connected acct-btn"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((v) => !v)}
+            >
+              <span className="status-dot" /> <b>{name}</b>
+            </button>
+            {menuOpen && (
+              <div className="menu" role="menu">
+                <div className="menu-label">Connected accounts</div>
+                {accounts.map((a) => (
+                  <button
+                    key={a.id}
+                    role="menuitem"
+                    className={"menu-item" + (a.current ? " current" : "")}
+                    onClick={async () => {
+                      if (a.current) return;
+                      await api.switchAccount(a.id);
+                      setMenuOpen(false);
+                      toast("Switched account");
+                      onAccountsChanged();
+                    }}
+                  >
+                    <span className="status-dot" />
+                    <span className="menu-name">{a.display_name || `Account ${a.id.slice(0, 6)}`}</span>
+                    {a.current && <span className="menu-tag">current</span>}
+                  </button>
+                ))}
+                {adding ? (
+                  <div className="menu-connect">
+                    <ConnectClaude
+                      onConnected={() => {
+                        setAdding(false);
+                        setMenuOpen(false);
+                        toast("Account connected");
+                        onAccountsChanged();
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <button role="menuitem" className="menu-item" onClick={() => setAdding(true)}>
+                    + Connect another account
+                  </button>
+                )}
+                <div className="menu-sep" />
+                <a role="menuitem" className="menu-item" href="/auth/logout">
+                  <IconLogOut size={15} /> Log out
+                </a>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+      <nav className="dash-tabs-mobile" aria-label="Sections">
+        {NAV.map((n) => (
+          <Link key={n.to} to={n.to} className={"dash-tab" + (route === n.to ? " active" : "")}>
+            {n.label}
+          </Link>
+        ))}
+      </nav>
+    </header>
+  );
+}
+
+/* ---------- overview ---------- */
+
+const MODE_LABEL = { off: "Off", fixed: "Fixed schedule", autopilot: "Autopilot" } as const;
+
+function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }) {
+  const s = me.snapshot;
+  const [busy, setBusy] = useState<"poll" | "start" | null>(null);
+  const models = s?.fiveHour?.perModel ?? [];
+  const windowActive = !!s?.fiveHour && Date.parse(s.fiveHour.resetsAt) > Date.now();
+  const ap = me.autopilot;
+
+  const refresh = async () => {
+    setBusy("poll");
+    try {
+      await api.poll();
+      toast("Usage refreshed");
+    } catch (e) {
+      toast(`Refresh failed: ${(e as Error).message}`, "error");
+    } finally {
+      setBusy(null);
+      reload();
+    }
+  };
+  const startNow = async () => {
+    setBusy("start");
+    try {
+      await api.startNow();
+      toast("Window started");
+    } catch (e) {
+      toast(`Couldn't start a window: ${(e as Error).message}`, "error");
+    } finally {
+      setBusy(null);
+      reload();
+    }
+  };
+
+  return (
+    <>
+      {me.health?.lastError && (
+        <div className="banner banner-error">
+          <IconAlert size={18} />
+          <div>
+            <strong>Usage fetch {me.health.lastError.kind} error</strong>
+            <span> {me.health.lastError.message}</span>
+            <span className="muted"> · {fmtClockTz(me.health.lastError.at, tz)}</span>
+            {me.health.lastError.kind === "auth" && (
+              <span className="muted"> (token refresh failed; reconnect if this persists)</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {me.notifications.filter((n) => !n.read_at).length > 0 && (
+        <div className="notifs">
+          {me.notifications
+            .filter((n) => !n.read_at)
+            .slice(0, 3)
+            .map((n) => (
+              <div key={n.id} className="notif">
+                <IconBell size={15} />
+                <span>{n.message}</span>
+                <span className="muted notif-time">{fmtClockTz(sqlTime(n.created_at), tz)}</span>
+              </div>
+            ))}
+          <Link to="/alerts" className="notifs-more">
+            See all alerts
+          </Link>
+        </div>
+      )}
+
+      <div className="dash-grid">
+        <section className={"card" + (s?.useItOrLoseIt ? " card-amber" : "")}>
+          <div className="card-head">
+            <h2>
+              <IconClock size={16} /> 5-hour window
+            </h2>
+            {s?.fiveHour && windowActive && (
+              <span className="reset-pill">
+                resets in <ResetCountdown stat={s.fiveHour} fetchedAt={s.fetchedAt} />
+                <span className="muted"> · {fmtClockTz(s.fiveHour.resetsAt, tz)}</span>
+              </span>
+            )}
+          </div>
+          {s?.fiveHour ? (
+            <>
+              <div className="num-row">
+                <div className={`big-num tone-text-${toneFor(s.fiveHour.pct)}`}>
+                  {windowActive ? pctText(s.fiveHour.pct) : "0"}
+                  <span>%</span>
+                </div>
+                <div className="num-meta">
+                  {windowActive
+                    ? `${s.fiveHour.used}${s.fiveHour.limit ? ` / ${s.fiveHour.limit}` : ""} used`
+                    : "No window running"}
+                </div>
+              </div>
+              <Meter pct={windowActive ? s.fiveHour.pct : 0} size="lg" />
+              <div className="card-foot">
+                {windowActive && s.burnRateEta ? (
+                  <span className="muted">
+                    <IconFlame size={14} /> At this pace you run out around{" "}
+                    <b className="fg">{fmtClockTz(s.burnRateEta, tz)}</b>
+                  </span>
+                ) : (
+                  <span className="muted">
+                    <IconFlame size={14} /> {windowActive ? "Pace looks fine for this window" : "Your next prompt opens a fresh window"}
+                  </span>
+                )}
+                {windowActive && !s.useItOrLoseIt && s.fiveHour.pct !== null && s.fiveHour.pct < 1 && (
+                  <span className="chip">
+                    <IconGauge size={13} /> {Math.round((1 - s.fiveHour.pct) * 100)}% headroom before reset
+                  </span>
+                )}
+                {s.useItOrLoseIt && (
+                  <span className="chip chip-amber">
+                    <IconAlert size={13} /> Use it or lose it: {Math.round((1 - (s.fiveHour.pct ?? 0)) * 100)}% expires at reset
+                  </span>
+                )}
+              </div>
+            </>
+          ) : (
+            <p className="empty">No usage data yet. The first poll runs shortly.</p>
+          )}
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <h2>
+              <IconCalendar size={16} /> Weekly limit
+            </h2>
+            {s?.weekly.resetsAt && <span className="muted xs">resets {fmtDayTz(s.weekly.resetsAt, tz)}</span>}
+          </div>
+          {s ? (
+            <>
+              <div className="num-row">
+                <div className={`mid-num tone-text-${toneFor(s.weekly.pct)}`}>
+                  {pctText(s.weekly.pct)}
+                  <span>%</span>
+                </div>
+                <div className="num-meta">
+                  {s.weekly.used}
+                  {s.weekly.limit ? ` / ${s.weekly.limit}` : ""} used
+                </div>
+              </div>
+              <Meter pct={s.weekly.pct} />
+              {s.resetGrants && (
+                <p className="muted small card-note">Reset grants: {s.resetGrants.eligible ? "eligible" : "not eligible"}</p>
+              )}
+            </>
+          ) : (
+            <p className="empty">Waiting for the first poll.</p>
+          )}
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <h2>
+              <IconSparkle size={16} /> By model
+            </h2>
+            <span className="muted xs">current 5-hour window</span>
+          </div>
+          {models.length > 0 && windowActive ? (
+            <ModelStack rows={models.map((m) => ({ label: modelLabel(m.model), color: modelColor(m.model), value: m.count }))} />
+          ) : (
+            <p className="empty">No model usage in this window yet.</p>
+          )}
+        </section>
+
+        <section className={"card autopilot-card" + (ap?.mode !== "off" ? " on" : "")}>
+          <div className="card-head">
+            <h2>
+              <IconCalendarClock size={16} /> Autopilot
+            </h2>
+            <span className={"mode-pill mode-" + (ap?.mode ?? "off")}>{MODE_LABEL[ap?.mode ?? "off"]}</span>
+          </div>
+          {ap && ap.mode !== "off" ? (
+            <div className="ap-summary">
+              <div>
+                <span className="muted small">Next window opens</span>
+                <div className="ap-next">
+                  {ap.next ? `${fmtDayTz(ap.next.scheduledFor, tz)}, ${fmtClockTz(ap.next.scheduledFor, tz)}` : "Nothing scheduled"}
+                </div>
+              </div>
+              {ap.lastRun && (
+                <p className="muted small">
+                  Last run: {ap.lastRun.status} · {ap.lastRun.detail}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="muted small">
+              Autopilot opens your 5-hour windows on a plan built around your workday, so resets land mid-day
+              instead of mid-flow.
+            </p>
+          )}
+          <div className="card-actions">
+            <Link to="/autopilot" className="btn btn-primary">
+              {ap?.mode === "off" ? "Set up autopilot" : "Manage"}
+            </Link>
+            <button className="btn btn-ghost" onClick={startNow} disabled={busy !== null || windowActive} title={windowActive ? "A window is already running" : ""}>
+              {busy === "start" ? "Starting…" : "Start a window now"}
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {s?.fetchedAt && (
+        <p className="dash-updated">
+          Last updated {fmtClockTz(s.fetchedAt, tz)} ·{" "}
+          <button className="link-btn" onClick={refresh} disabled={busy !== null}>
+            {busy === "poll" ? "refreshing…" : "refresh now"}
+          </button>
+        </p>
+      )}
+    </>
+  );
+}

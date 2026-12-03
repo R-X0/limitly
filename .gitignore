@@ -1,0 +1,11 @@
+node_modules/
+dist/
+apps/server/public/app.js
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.competitors/
+.token-encryption-key*
+*.bak-*

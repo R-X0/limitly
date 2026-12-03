@@ -1,0 +1,651 @@
+/**
+ * Express server: OAuth flow, dashboard API, statusline endpoint, and the
+ * two schedulers (usage polling every POLL_MINUTES, window-start pings every
+ * minute).
+ *
+ * Env:
+ *   PORT                 (default 3000)
+ *   DATABASE_PATH        (default ./data/claude-usage.db)
+ *   TOKEN_ENCRYPTION_KEY 32-byte key (base64/hex) for tokens at rest; required when NODE_ENV=production
+ *   BASE_URL            public origin, e.g. https://usage.example.com
+ *   OAUTH_REDIRECT_URI   override (default Claude's official
+ *                       https://platform.claude.com/oauth/code/callback — the
+ *                       platform code flow: the user pastes the code shown on
+ *                       that page back into this app)
+ *   POLL_MINUTES        usage poll interval per account (default 10)
+ *   DISABLE_SCHEDULERS  "1" = serve the app without polling/autopilot (demos, tests)
+ */
+import express from "express";
+import path from "node:path";
+import { mkdirSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  Store,
+  buildAuthorizeUrl,
+  exchangeCode,
+  generatePkce,
+  DEFAULT_REDIRECT_URI,
+  fetchUsage,
+  statusline,
+  startWindow,
+  UsageFetchError,
+  evaluateAlerts,
+  mergeSettings,
+  SettingsValidationError,
+  planWindows,
+  upcomingSlots,
+  buildHistory,
+  windowsToCsv,
+  LOOKBACK_OPTIONS,
+  fmtMinuteOfDay,
+  headroomPercent,
+} from "@claude-usage/core";
+import type { RawUsage, Settings, UsageSnapshot } from "@claude-usage/core";
+import { startSchedulers } from "./scheduler.js";
+import { deliverAlerts, postWebhook } from "./notify.js";
+
+const PORT = Number(process.env.PORT ?? 3000);
+const DATABASE_PATH = process.env.DATABASE_PATH ?? path.join(process.cwd(), "data", "claude-usage.db");
+mkdirSync(path.dirname(DATABASE_PATH), { recursive: true });
+const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`;
+// Claude only supports its official redirect for the code flow; the user pastes
+// the code displayed at that page back here. Do NOT point this at localhost.
+const REDIRECT_URI = process.env.OAUTH_REDIRECT_URI ?? DEFAULT_REDIRECT_URI;
+
+const store = new Store(DATABASE_PATH);
+
+// In-memory PKCE state (code_verifier ↔ state). Single-process is fine for v1.
+const pendingFlows = new Map<string, { code_verifier: string; redirect_uri: string; createdAt: number }>();
+const FLOW_TTL_MS = 15 * 60_000;
+const MAX_PENDING_FLOWS = 2000;
+/** The OAuth `state` is also set as a cookie so a callback only completes in the browser that started it. */
+const OAUTH_COOKIE = "cu_oauth";
+function prunePendingFlows(now = Date.now()) {
+  for (const [k, f] of pendingFlows) if (now - f.createdAt > FLOW_TTL_MS) pendingFlows.delete(k);
+  while (pendingFlows.size >= MAX_PENDING_FLOWS) pendingFlows.delete(pendingFlows.keys().next().value as string);
+}
+
+// Trivial signed-cookie session: cookie value "<accountId>.<hmac>".
+import { createHmac, timingSafeEqual } from "node:crypto";
+if (!process.env.SESSION_SECRET && process.env.NODE_ENV === "production") {
+  console.error(
+    "[security] SESSION_SECRET is not set: sessions use a random per-process secret, so every deploy logs everyone out. Set SESSION_SECRET."
+  );
+}
+const SESSION_SECRET = process.env.SESSION_SECRET ?? randomBytes(32).toString("hex");
+
+/** Constant-time compare that never throws (length or multi-byte mismatches just return false). */
+function safeEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+function sign(accountId: string): string {
+  return `${accountId}.${createHmac("sha256", SESSION_SECRET).update(accountId).digest("hex")}`;
+}
+function verify(cookie: string | undefined): string | null {
+  if (!cookie) return null;
+  const idx = cookie.lastIndexOf(".");
+  if (idx < 0) return null;
+  const id = cookie.slice(0, idx);
+  return safeEqual(sign(id), cookie) ? id : null;
+}
+
+/**
+ * Accounts this browser has connected, as a signed cookie "id1,id2.<hmac>".
+ * Multi-account listing and switching are limited to these ids, so knowing an
+ * account id is never enough to open it.
+ */
+const ACCOUNTS_COOKIE = "cu_accounts";
+function signList(ids: string[]): string {
+  const v = ids.join(",");
+  return `${v}.${createHmac("sha256", SESSION_SECRET).update(`list:${v}`).digest("hex")}`;
+}
+function verifyList(cookie: string | undefined): string[] {
+  if (!cookie) return [];
+  const idx = cookie.lastIndexOf(".");
+  if (idx < 0) return [];
+  const v = cookie.slice(0, idx);
+  if (!safeEqual(signList(v ? v.split(",") : []), cookie)) return [];
+  return v ? v.split(",").filter(Boolean) : [];
+}
+const SECURE = BASE_URL.startsWith("https://") ? "; Secure" : "";
+const COOKIE_ATTRS = `HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax${SECURE}`;
+function sessionCookies(accountId: string, knownIds: string[]): string[] {
+  const ids = [...new Set([...knownIds, accountId])].slice(-10);
+  return [`cu_session=${sign(accountId)}; ${COOKIE_ATTRS}`, `${ACCOUNTS_COOKIE}=${signList(ids)}; ${COOKIE_ATTRS}`];
+}
+
+const app = express();
+app.use(express.json({ limit: "64kb" }));
+app.use(express.urlencoded({ extended: false, limit: "16kb" })); // the no-JS /auth/connect form posts urlencoded
+
+// CSRF defense in depth: a state-changing request that carries an Origin must
+// come from this site. (Clients without an Origin, like curl or the CLI, pass.)
+app.use((req, res, next) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const origin = req.headers.origin;
+  if (!origin) return next();
+  let host: string | null = null;
+  try {
+    host = new URL(origin).host;
+  } catch {
+    /* malformed Origin */
+  }
+  const allowed = host !== null && (host === req.headers.host || host === new URL(BASE_URL).host);
+  if (!allowed) return res.status(403).json({ error: "cross-site request blocked" });
+  next();
+});
+app.use(express.static(path.join(__dirname, "..", "..", "public")));
+app.use((req, _res, next) => {
+  // cookie parsing without an extra dep
+  const raw = req.headers.cookie ?? "";
+  (req as any).sessionAccountId = undefined;
+  (req as any).knownAccountIds = [] as string[];
+  for (const part of raw.split(";")) {
+    const [k, ...v] = part.trim().split("=");
+    const value = v.join("=");
+    if (k === "cu_session") (req as any).sessionAccountId = verify(value);
+    if (k === OAUTH_COOKIE) (req as any).oauthState = value;
+    if (k === ACCOUNTS_COOKIE) {
+      let decoded = value;
+      try {
+        decoded = decodeURIComponent(value);
+      } catch {
+        decoded = ""; // malformed cookie: treat as absent rather than failing the request
+      }
+      (req as any).knownAccountIds = verifyList(decoded);
+    }
+  }
+  next();
+});
+
+// ---- OAuth (Claude platform code flow) ----
+// /auth/connect opens Claude's authorize page in a new tab and shows a form
+// where the user pastes the authorization code displayed on
+// platform.claude.com/oauth/code/callback. That code is POSTed back to
+// /auth/callback and exchanged for tokens.
+app.get("/auth/connect", (req, res) => {
+  const state = randomBytes(16).toString("hex");
+  const pkce = generatePkce();
+  prunePendingFlows();
+  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI, createdAt: Date.now() });
+  res.setHeader("set-cookie", `${OAUTH_COOKIE}=${state}; HttpOnly; Path=/; Max-Age=900; SameSite=Lax${SECURE}`);
+  const authorizeUrl = buildAuthorizeUrl({ code_challenge: pkce.code_challenge, state, redirect_uri: REDIRECT_URI });
+  // JSON mode: the dashboard fetches this, opens the authorize URL in a NEW
+  // tab itself, and shows the paste-code form inline. HTML mode is the
+  // full-page fallback.
+  if (req.query.format === "json") {
+    return res.json({ authorize_url: authorizeUrl, state });
+  }
+  res.setHeader("content-type", "text/html");
+  res.send(
+    `<html><head><title>Connect Claude</title></head>` +
+      `<body style="font-family:system-ui;max-width:48ch;margin:3rem auto">` +
+      `<h1>Connect Claude</h1>` +
+      `<p>A new tab should have opened asking you to authorize this app on claude.com.</p>` +
+      `<script>window.open(${JSON.stringify(authorizeUrl)}, "_blank", "noopener");</script>` +
+      `<noscript><p><a href="${authorizeUrl}">Open the authorization page</a> (opens in this tab; come back here afterwards).</p></noscript>` +
+      `<p>After you approve, that page shows an <strong>authorization code</strong>.` +
+      ` Paste it below (the part before any “#…” suffix is enough):</p>` +
+      `<form method="POST" action="/auth/callback">` +
+      `<input type="hidden" name="state" value="${state}">` +
+      `<input type="text" name="code" placeholder="paste the code shown on the authorization page" ` +
+      `style="width:100%;padding:0.5rem" autofocus autocomplete="off">` +
+      `<p><button type="submit">Submit code</button></p>` +
+      `</form>` +
+      `<p><a href="/">← back to dashboard</a></p>` +
+      `</body></html>`
+  );
+});
+
+app.post("/auth/callback", async (req, res) => {
+  // The code is displayed (not redirected) to the user on
+  // platform.claude.com/oauth/code/callback; anything after a "#" is a
+  // fragment suffix, not part of the code.
+  // Body only (never the query string), and the state must match this browser's
+  // own cu_oauth cookie: otherwise a crafted link could log a victim into an
+  // attacker's Claude account (login CSRF).
+  const code = String(req.body?.code ?? "").split("#")[0].trim();
+  const state = String(req.body?.state ?? "");
+  const flow = pendingFlows.get(state);
+  const sameBrowser = typeof (req as any).oauthState === "string" && safeEqual((req as any).oauthState, state);
+  if (!code || !flow || !sameBrowser || Date.now() - flow.createdAt > FLOW_TTL_MS) {
+    res.setHeader("content-type", "text/plain; charset=utf-8");
+    return res.status(400).send("Missing code or unknown or expired state. Restart from /auth/connect in this browser.");
+  }
+  pendingFlows.delete(state);
+  try {
+    const tokens = await exchangeCode({
+      code,
+      code_verifier: flow.code_verifier,
+      state,
+      redirect_uri: flow.redirect_uri,
+    });
+    const account = store.createAccount(tokens, null, null);
+    res.setHeader("set-cookie", sessionCookies(account.id, (req as any).knownAccountIds ?? []));
+    if (req.query.format === "json") {
+      // Dashboard inline flow: the page is already showing the paste form.
+      return res.json({ ok: true, api_key: account.api_key, connected: true });
+    }
+    // Also surface the API key once for CLI/statusline use.
+    res.setHeader("content-type", "text/html");
+    res.send(
+      `<html><body><p>Connected! You can close the authorization tab.</p>` +
+        `<p>CLI / statusline key (save it): <code>${account.api_key}</code></p>` +
+        `<p><a href="/">Open dashboard</a></p></body></html>`
+    );
+  } catch (err) {
+    res.setHeader("content-type", "text/plain; charset=utf-8");
+    res.status(502).send(`Token exchange failed: ${String(err)}`);
+  }
+});
+
+// Legacy GET callback kept for any old links: show the paste-code form again.
+app.get("/auth/callback", (_req, res) => res.redirect(302, "/auth/connect"));
+
+app.get("/auth/logout", (req, res) => {
+  res.setHeader("set-cookie", ["cu_session=; Path=/; Max-Age=0", `${ACCOUNTS_COOKIE}=; Path=/; Max-Age=0`]);
+  res.redirect("/");
+});
+
+// ---- API ----
+/**
+ * The signed-in account. The CLI key (`?key=` / `x-api-key`) is a read-only
+ * credential: it lives in shell configs and URLs, so it is only honored where
+ * `allowKey` is set (GET /api/statusline and GET /api/me). Everything that
+ * changes state needs the browser session.
+ */
+function currentAccount(req: express.Request, allowKey = false) {
+  const id = (req as any).sessionAccountId as string | undefined;
+  if (id) return store.getAccount(id);
+  if (!allowKey) return null;
+  const key = String(req.headers["x-api-key"] ?? req.query.key ?? "");
+  return key ? store.getAccountByKey(key) : null;
+}
+
+/** Tiny in-memory rate limiter: at most `max` hits per `windowMs` per key. */
+const hits = new Map<string, number[]>();
+function rateLimited(key: string, max: number, windowMs: number): boolean {
+  const now = Date.now();
+  const recent = (hits.get(key) ?? []).filter((t) => now - t < windowMs);
+  if (recent.length >= max) {
+    hits.set(key, recent);
+    return true;
+  }
+  recent.push(now);
+  hits.set(key, recent);
+  if (hits.size > 10_000) hits.clear();
+  return false;
+}
+
+/** Use-it-or-lose-it computed live with the account's own lead time and headroom. */
+function useItOrLoseIt(snapshot: UsageSnapshot | null, settings: Settings, now: Date): boolean {
+  const w = snapshot?.fiveHour;
+  if (!w || w.pct === null || !settings.alerts.useItOrLoseIt) return false;
+  const mins = (Date.parse(w.resetsAt) - now.getTime()) / 60000;
+  return mins > 0 && mins <= settings.alerts.useItLeadMinutes && headroomPercent(w) >= settings.alerts.minHeadroomPct;
+}
+
+function requireAccount(req: express.Request, res: express.Response) {
+  const account = currentAccount(req);
+  if (!account) {
+    res.status(401).json({ error: "not connected" });
+    return null;
+  }
+  return account;
+}
+
+app.get("/api/me", (req, res) => {
+  const account = currentAccount(req, true);
+  if (!account) return res.status(401).json({ error: "not connected" });
+  const now = new Date();
+  const settings = store.getSettings(account.id);
+  const snapshot = store.latestSnapshot(account.id);
+  const health = getAccountHealth(account.id);
+  const runs = store.listAutopilotRuns(account.id, 1);
+  res.json({
+    connected: true,
+    display_name: account.display_name,
+    window_schedule_hour: settings.autopilot.mode === "fixed" ? settings.autopilot.fixedHour : null,
+    snapshot: snapshot ? { ...snapshot, useItOrLoseIt: useItOrLoseIt(snapshot, settings, now) } : null,
+    health,
+    timezone: settings.timezone,
+    autopilot: {
+      mode: settings.autopilot.mode,
+      next: upcomingSlots(settings, now, 1)[0] ?? null,
+      lastRun: runs[0] ?? null,
+    },
+    unread: store.unreadCount(account.id),
+    notifications: store.listNotifications(account.id, 5),
+  });
+});
+
+// ---- settings ----
+app.get("/api/settings", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  res.json({ settings: store.getSettings(account.id) });
+});
+
+app.put("/api/settings", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  try {
+    const next = mergeSettings(store.getSettings(account.id), req.body?.settings ?? req.body);
+    store.saveSettings(account.id, next);
+    res.json({ ok: true, settings: next });
+  } catch (err) {
+    if (err instanceof SettingsValidationError) return res.status(400).json({ error: "invalid settings", errors: err.errors });
+    throw err;
+  }
+});
+
+app.post("/api/settings/test-webhook", async (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  if (rateLimited(`webhook:${account.id}`, 5, 60_000)) {
+    return res.status(429).json({ ok: false, error: "too many test alerts; wait a minute" });
+  }
+  const url = String(req.body?.url ?? store.getSettings(account.id).delivery.webhookUrl ?? "");
+  if (!url) return res.status(400).json({ ok: false, error: "no webhook URL set" });
+  const result = await postWebhook(url, { kind: "test", message: "Test alert. Your Limitly webhook is connected." });
+  res.status(result.ok ? 200 : 502).json(result);
+});
+
+// ---- autopilot ----
+app.get("/api/autopilot", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  const now = new Date();
+  const settings = store.getSettings(account.id);
+  const plan = planWindows(settings.workday, settings.autopilot.leadMinutes);
+  const history = buildHistory(
+    store.snapshotsSince(account.id, new Date(now.getTime() - 30 * 86_400_000).toISOString()),
+    settings,
+    30,
+    now
+  );
+  res.json({
+    mode: settings.autopilot.mode,
+    timezone: settings.timezone,
+    workday: settings.workday,
+    plan: {
+      ...plan,
+      windows: plan.windows.map((w) => ({ ...w, startLabel: fmtMinuteOfDay(w.start), endLabel: fmtMinuteOfDay(w.end) })),
+    },
+    upcoming: upcomingSlots(settings, now, 6),
+    runs: store.listAutopilotRuns(account.id, 15),
+    suggestion: history.suggestion,
+  });
+});
+
+/** Preview a plan for an unsaved workday/lead (the Autopilot page's live preview). */
+app.post("/api/autopilot/plan", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  const current = store.getSettings(account.id);
+  try {
+    const draft = mergeSettings(current, { workday: req.body?.workday, autopilot: { leadMinutes: req.body?.leadMinutes ?? null } });
+    const plan = planWindows(draft.workday, draft.autopilot.leadMinutes);
+    res.json({
+      ...plan,
+      windows: plan.windows.map((w) => ({ ...w, startLabel: fmtMinuteOfDay(w.start), endLabel: fmtMinuteOfDay(w.end) })),
+    });
+  } catch (err) {
+    if (err instanceof SettingsValidationError) return res.status(400).json({ error: "invalid plan", errors: err.errors });
+    throw err;
+  }
+});
+
+/** Start a window right now (manual override, same 1-token request the autopilot sends). */
+app.post("/api/autopilot/start-now", async (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  if (rateLimited(`start:${account.id}`, 1, 60_000)) {
+    return res.status(429).json({ ok: false, error: "a window was just started; wait a minute" });
+  }
+  const key = `manual:${new Date().toISOString()}`;
+  try {
+    const token = await store.getValidAccessToken(account);
+    await startWindow({ access_token: token });
+    store.recordAutopilotRun(account.id, key, "manual", "started from the dashboard");
+    store.addNotification(account.id, "window_started", "You started a 5-hour window from the dashboard.");
+    res.json({ ok: true });
+    pollAccount(store, account.id).catch(() => undefined);
+  } catch (err) {
+    try {
+      store.recordAutopilotRun(account.id, key, "failed", String(err instanceof Error ? err.message : err).slice(0, 300));
+    } catch {
+      /* logging the failure must not mask it */
+    }
+    res.status(502).json({ ok: false, error: String(err instanceof Error ? err.message : err) });
+  }
+});
+
+// ---- history (lookback) ----
+function lookbackDays(req: express.Request, settings: Settings): number {
+  const d = Number(req.query.days);
+  return (LOOKBACK_OPTIONS as number[]).includes(d) ? d : settings.history.lookbackDays;
+}
+
+app.get("/api/history", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  const now = new Date();
+  const settings = store.getSettings(account.id);
+  const days = lookbackDays(req, settings);
+  const points = store.snapshotsSince(account.id, new Date(now.getTime() - days * 86_400_000).toISOString());
+  res.json(buildHistory(points, settings, days, now));
+});
+
+app.get("/api/history.csv", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  const now = new Date();
+  const settings = store.getSettings(account.id);
+  const days = lookbackDays(req, settings);
+  const points = store.snapshotsSince(account.id, new Date(now.getTime() - days * 86_400_000).toISOString());
+  res.setHeader("content-type", "text/csv; charset=utf-8");
+  res.setHeader("content-disposition", `attachment; filename="limitly-windows-${days}d.csv"`);
+  res.send(windowsToCsv(buildHistory(points, settings, days, now)));
+});
+
+// ---- notifications ----
+app.get("/api/notifications", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  res.json({ notifications: store.listNotifications(account.id, 100), unread: store.unreadCount(account.id) });
+});
+
+app.post("/api/notifications/read", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  store.markNotificationsRead(account.id);
+  res.json({ ok: true });
+});
+
+// ---- account: CLI key, multi-account, delete ----
+app.get("/api/account", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  res.json({
+    id: account.id,
+    display_name: account.display_name,
+    created_at: account.created_at,
+    api_key: account.api_key,
+    statusline_url: `${BASE_URL}/api/statusline?key=${account.api_key}`,
+  });
+});
+
+app.post("/api/account/rotate-key", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  res.json({ ok: true, api_key: store.rotateApiKey(account.id) });
+});
+
+app.delete("/api/account", (req, res) => {
+  const id = (req as any).sessionAccountId as string | undefined;
+  if (!id || !store.getAccount(id)) return res.status(401).json({ error: "not connected" });
+  store.deleteAccount(id);
+  accountHealth.delete(id);
+  const remaining = ((req as any).knownAccountIds as string[]).filter((x) => x !== id && store.getAccount(x));
+  res.setHeader(
+    "set-cookie",
+    remaining.length
+      ? sessionCookies(remaining[remaining.length - 1], remaining)
+      : ["cu_session=; Path=/; Max-Age=0", `${ACCOUNTS_COOKIE}=; Path=/; Max-Age=0`]
+  );
+  res.json({ ok: true, switched_to: remaining[remaining.length - 1] ?? null });
+});
+
+app.get("/api/accounts", (req, res) => {
+  const id = (req as any).sessionAccountId as string | undefined;
+  const known: string[] = (req as any).knownAccountIds ?? [];
+  const ids = id && !known.includes(id) ? [...known, id] : known;
+  res.json({
+    accounts: store.getAccounts(ids).map((a) => ({
+      id: a.id,
+      display_name: a.display_name,
+      connected_at: a.created_at,
+      current: a.id === id,
+    })),
+  });
+});
+
+app.post("/api/switch", (req, res) => {
+  const id = String(req.body?.account_id ?? req.query.account_id ?? "");
+  const known: string[] = (req as any).knownAccountIds ?? [];
+  const account = known.includes(id) ? store.getAccount(id) : null;
+  if (!account) return res.status(404).json({ error: "unknown account" });
+  res.setHeader("set-cookie", sessionCookies(account.id, known));
+  res.json({ ok: true, account_id: account.id });
+});
+
+app.post("/api/window-schedule", (req, res) => {
+  const account = currentAccount(req);
+  if (!account) return res.status(401).json({ error: "not connected" });
+  const hour = req.body?.hour;
+  if (hour !== null && (typeof hour !== "number" || hour < 0 || hour > 23 || !Number.isInteger(hour))) {
+    return res.status(400).json({ error: "hour must be an integer 0-23 or null" });
+  }
+  store.setWindowSchedule(account.id, hour);
+  res.json({ ok: true, window_schedule_hour: hour });
+});
+
+app.post("/api/poll", async (req, res) => {
+  const account = currentAccount(req);
+  if (!account) return res.status(401).json({ error: "not connected" });
+  try {
+    const snapshot = await pollAccount(store, account.id);
+    res.json({ ok: true, snapshot });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err instanceof Error ? err.message : err) });
+  }
+});
+
+// One-line output for `npx claude-usage statusline` (plain text).
+app.get("/api/statusline", async (req, res) => {
+  const account = currentAccount(req, true);
+  if (!account) return res.status(401).send("not connected");
+  const snapshot = store.latestSnapshot(account.id);
+  if (!snapshot) return res.send("5h –");
+  res.setHeader("content-type", "text/plain; charset=utf-8");
+  res.send(statusline(snapshot) + "\n");
+});
+
+app.get("/api/health", (_req, res) => res.json({ ok: true }));
+
+app.get("/terms", (_req, res) =>
+  res.send(
+    `<html><body style="font-family:system-ui;max-width:60ch;margin:2rem auto">
+      <h1>Terms of Service</h1>
+      <p>Free service. You connect your own Anthropic/Claude account via OAuth; we fetch <em>your</em> usage data on your behalf.</p>
+      <p>We store your access and refresh tokens to poll your usage. You can disconnect at any time from Settings → Data &amp; account, which permanently deletes your tokens and data.</p>
+      <p>No warranty. Not affiliated with Anthropic.</p>
+      <p><a href="/">← back</a></p></body></html>`
+  )
+);
+app.get("/privacy", (_req, res) =>
+  res.send(
+    `<html><body style="font-family:system-ui;max-width:60ch;margin:2rem auto">
+      <h1>Privacy Policy</h1>
+      <p><strong>What we store:</strong> your OAuth access token, refresh token, account id, and the usage snapshots we fetch for you. Tokens are encrypted at rest (AES-256-GCM) with a key kept outside the database.</p>
+      <p><strong>Why:</strong> we store your access token to fetch your usage data (every few minutes) so your dashboard stays current. Refresh tokens are required to keep access without re-login.</p>
+      <p><strong>Retention:</strong> usage snapshots are kept for the period you choose in Settings (180 days by default, or forever). Deleting your account from Settings removes all tokens, snapshots, alerts and autopilot history immediately.</p><p><strong>Alerts:</strong> if you add a webhook (Discord, Slack or any https endpoint), alert text is sent to that URL. Nothing else is shared.</p>
+      <p><strong>What we don't do:</strong> we don't read your conversations, don't send messages on your behalf (except the 1-token window-start requests you turn on with the scheduler or autopilot), and never sell data.</p>
+      <p><a href="/">← back</a></p></body></html>`
+  )
+);
+
+
+// Last-resort error handler: log, never leak a stack trace to the client.
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error("[http] unhandled error:", err);
+  if (!res.headersSent) res.status(500).json({ error: "internal error" });
+});
+
+app.get("*", (_req, res) => res.sendFile(path.join(__dirname, "..", "..", "public", "index.html")));
+
+// ---- poll one account now (shared with the scheduler) ----
+
+/** Per-account health surfaced to the dashboard (in-memory; not sensitive). */
+export interface AccountHealth {
+  lastError: { kind: string; message: string; at: string } | null;
+  lastSuccessAt: string | null;
+}
+const accountHealth = new Map<string, AccountHealth>();
+export function getAccountHealth(accountId: string): AccountHealth {
+  return accountHealth.get(accountId) ?? { lastError: null, lastSuccessAt: null };
+}
+
+export async function pollAccount(store: Store, accountId: string) {
+  const account = store.getAccount(accountId);
+  if (!account) return null;
+  const health = getAccountHealth(accountId);
+  try {
+    const accessToken = await store.getValidAccessToken(account);
+    let raw: RawUsage;
+    try {
+      raw = await fetchUsage({ access_token: accessToken });
+    } catch (err) {
+      // Auth rejected on a token we thought was fresh: force one refresh-token
+      // rotation and retry once. If the refresh also fails, the error
+      // propagates as a clear auth error state.
+      if (err instanceof UsageFetchError && err.kind === "auth") {
+        const fresh = await store.forceRefreshToken(store.getAccount(accountId)!);
+        raw = await fetchUsage({ access_token: fresh });
+      } else {
+        throw err;
+      }
+    }
+    const prev = store.latestSnapshot(accountId);
+    const snapshot = store.saveRaw(accountId, raw);
+    const settings = store.getSettings(accountId);
+    try {
+      await deliverAlerts(store, accountId, settings, evaluateAlerts(prev, snapshot, settings));
+    } catch (err) {
+      console.error(`[alerts] ${accountId}:`, String(err));
+    }
+    accountHealth.set(accountId, { lastError: null, lastSuccessAt: snapshot.fetchedAt });
+    return snapshot;
+  } catch (err) {
+    const kind = err instanceof UsageFetchError ? err.kind
+      : /refresh/i.test(String(err)) ? "auth"
+      : "unknown";
+    health.lastError = { kind, message: String(err instanceof Error ? err.message : err), at: new Date().toISOString() };
+    accountHealth.set(accountId, health);
+    throw err;
+  }
+}
+export { store, app };
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`claude-usage web listening on ${BASE_URL} (db: ${DATABASE_PATH})`);
+    process.on("unhandledRejection", (reason) => console.error("[process] unhandled rejection:", reason));
+    if (process.env.DISABLE_SCHEDULERS === "1") console.log("schedulers disabled (DISABLE_SCHEDULERS=1)");
+    else startSchedulers(store, pollAccount);
+  });
+}
