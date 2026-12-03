@@ -4,7 +4,7 @@
   "description": "Claude usage tracker web app: OAuth flow, usage polling, dashboard, schedulers",
   "main": "dist/src/server.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json && node build-client.mjs",
+    "build": "npm --prefix ../../packages/core run build && tsc -p tsconfig.json && node build-client.mjs",
     "start": "node dist/src/server.js",
     "dev": "tsc -p tsconfig.json -w",
     "test": "node --test dist/test/*.test.js"
