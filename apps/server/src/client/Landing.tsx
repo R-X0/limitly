@@ -126,13 +126,6 @@ export function ConnectClaude({
           Opens Claude's authorization page in a new tab, the same OAuth flow as <code>claude /login</code>. We store
           your access token only to fetch your usage. <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a>
         </p>
-        <p className="fineprint">
-          Rather not share your Claude login?{" "}
-          <button type="button" className="link-btn" onClick={startLocal}>
-            Use the local agent
-          </button>{" "}
-          instead: it reads the usage Claude Code already shows you and sends only the percentages.
-        </p>
       </div>
     );
   }
@@ -683,11 +676,11 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
       <section className="section" id="install">
         <div className="container install">
           <div className="section-head">
-            <span className="kicker">Install</span>
-            <h2>One command. Ten seconds.</h2>
+            <span className="kicker">Also available</span>
+            <h2>Prefer a terminal?</h2>
             <p className="section-sub">
-              Prefer the terminal? Connect once, then copy your personal command from Settings, CLI &amp; statusline.
-              Nothing to install.
+              Connect once above, then copy your personal statusline command from Settings. Optional — the web dashboard
+              is the main experience.
             </p>
           </div>
           <div className="terminal">
