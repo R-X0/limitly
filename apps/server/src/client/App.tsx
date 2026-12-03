@@ -6,7 +6,6 @@ import {
   IconCalendar,
   IconCalendarClock,
   IconClock,
-  IconFlame,
   IconGauge,
   IconLogOut,
   IconSparkle,
@@ -27,12 +26,13 @@ import {
   useNow,
 } from "./ui.js";
 import { api, browserTimezone } from "./api.js";
-import type { Me, WindowStat } from "./api.js";
+import type { DashboardData, Me, WindowStat } from "./api.js";
 import { Link, useRoute } from "./router.js";
 import type { Route } from "./router.js";
 import { AutopilotPage } from "./Autopilot.js";
 import { HistoryPage } from "./History.js";
 import { SettingsPage } from "./Settings.js";
+import { DashboardExtras, LimitForecast } from "./DashboardExtras.js";
 import { AlertsPage } from "./Alerts.js";
 
 function pctText(pct: number | null): string {
@@ -115,7 +115,7 @@ export function App(): React.ReactElement {
       <Toaster />
       <AppHeader me={me} route={route} onAccountsChanged={load} />
       <main className="dash-main">
-        {route === "/" && <Overview me={me} tz={tz} reload={load} />}
+        {route === "/" && <Overview key={me.accountId} me={me} tz={tz} reload={load} />}
         {route === "/autopilot" && <AutopilotPage onChange={load} />}
         {route === "/history" && <HistoryPage tz={tz} />}
         {route === "/alerts" && <AlertsPage tz={tz} onRead={load} />}
@@ -245,6 +245,20 @@ const MODE_LABEL = { off: "Off", fixed: "Fixed schedule", autopilot: "Autopilot"
 
 function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }) {
   const s = me.snapshot;
+  const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [extrasFailed, setExtrasFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    api.dashboard().then((result) => {
+      if (active && result.accountId === me.accountId) {
+        setDashboard(result);
+        setExtrasFailed(false);
+      }
+    }).catch(() => {
+      if (active) setExtrasFailed(true);
+    });
+    return () => { active = false; };
+  }, [me]);
   const [busy, setBusy] = useState<"poll" | "start" | null>(null);
   const models = s?.fiveHour?.perModel ?? [];
   const windowActive = !!s?.fiveHour && Date.parse(s.fiveHour.resetsAt) > Date.now();
@@ -309,6 +323,7 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
         </div>
       )}
 
+      <LimitForecast forecast={dashboard?.forecast} snapshot={s} tz={tz} />
       <div className="dash-grid">
         <section className={"card" + (s?.useItOrLoseIt ? " card-amber" : "")}>
           <div className="card-head">
@@ -337,16 +352,6 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
               </div>
               <Meter pct={windowActive ? s.fiveHour.pct : 0} size="lg" />
               <div className="card-foot">
-                {windowActive && s.burnRateEta ? (
-                  <span className="muted">
-                    <IconFlame size={14} /> At this pace you run out around{" "}
-                    <b className="fg">{fmtClockTz(s.burnRateEta, tz)}</b>
-                  </span>
-                ) : (
-                  <span className="muted">
-                    <IconFlame size={14} /> {windowActive ? "Pace looks fine for this window" : "Your next prompt opens a fresh window"}
-                  </span>
-                )}
                 {windowActive && !s.useItOrLoseIt && s.fiveHour.pct !== null && s.fiveHour.pct < 1 && (
                   <span className="chip">
                     <IconGauge size={13} /> {Math.round((1 - s.fiveHour.pct) * 100)}% headroom before reset
@@ -455,6 +460,8 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
           )}
         </section>
       </div>
+
+      <DashboardExtras data={dashboard} setData={setDashboard} snapshot={s} failed={extrasFailed} />
 
       {s?.fetchedAt && (
         <p className="dash-updated">

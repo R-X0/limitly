@@ -98,6 +98,12 @@ export class LocalAccountError extends Error {
   }
 }
 
+export interface PingSettings {
+  fiveHourReset: boolean;
+  usage80: boolean;
+  weeklyReset: boolean;
+}
+
 export class Store {
   private db: Database.Database;
   private key: Buffer;
@@ -137,6 +143,17 @@ export class Store {
         account_id TEXT PRIMARY KEY REFERENCES accounts(id),
         data TEXT NOT NULL,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE IF NOT EXISTS ping_settings (
+        account_id TEXT PRIMARY KEY REFERENCES accounts(id),
+        fiveHourReset INTEGER NOT NULL,
+        usage80 INTEGER NOT NULL,
+        weeklyReset INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS weather_votes (
+        account_id TEXT PRIMARY KEY REFERENCES accounts(id),
+        tighter INTEGER NOT NULL,
+        voted_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS autopilot_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -425,6 +442,36 @@ export class Store {
     this.db.prepare("UPDATE accounts SET window_schedule_hour = ? WHERE id = ?").run(legacyHour, accountId);
   }
 
+  getPingSettings(accountId: string): PingSettings {
+    const row = this.db.prepare("SELECT * FROM ping_settings WHERE account_id = ?").get(accountId) as
+      Record<keyof PingSettings, number> | undefined;
+    return {
+      fiveHourReset: Boolean(row?.fiveHourReset),
+      usage80: Boolean(row?.usage80),
+      weeklyReset: Boolean(row?.weeklyReset),
+    };
+  }
+
+  savePingSettings(accountId: string, settings: PingSettings): void {
+    this.db.prepare("INSERT OR REPLACE INTO ping_settings VALUES (?, ?, ?, ?)")
+      .run(accountId, Number(settings.fiveHourReset), Number(settings.usage80), Number(settings.weeklyReset));
+  }
+
+  voteWeather(accountId: string, tighter: boolean, now: Date): void {
+    this.db.prepare("INSERT OR REPLACE INTO weather_votes VALUES (?, ?, ?)")
+      .run(accountId, Number(tighter), now.toISOString());
+  }
+
+  getWeather(accountId: string, now: Date) {
+    const cutoff = new Date(now.getTime() - 7 * 86_400_000).toISOString();
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS total, COALESCE(SUM(tighter), 0) AS tighter,
+        MAX(CASE WHEN account_id = ? THEN tighter END) AS vote
+      FROM weather_votes WHERE voted_at >= ?
+    `).get(accountId, cutoff) as { total: number; tighter: number; vote: number | null };
+    return { total: row.total, tighter: row.tighter, vote: row.vote === null ? null : Boolean(row.vote) };
+  }
+
   // ---- history ----
 
   snapshotsSince(accountId: string, sinceIso: string): Array<{ fetchedAt: string; snapshot: UsageSnapshot }> {
@@ -564,7 +611,7 @@ export class Store {
   /** Permanently delete an account and everything stored for it. */
   deleteAccount(accountId: string): void {
     this.db.transaction(() => {
-      for (const table of ["usage_snapshots", "notifications", "account_settings", "autopilot_runs"]) {
+      for (const table of ["usage_snapshots", "notifications", "account_settings", "autopilot_runs", "ping_settings", "weather_votes"]) {
         this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
       }
       // Page views stay (they are site traffic), but no longer point at the deleted account.

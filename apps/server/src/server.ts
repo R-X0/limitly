@@ -45,6 +45,7 @@ import {
   rawFromRateLimits,
   RateLimitsValidationError,
 } from "@claude-usage/core";
+import { forecastQuota } from "@claude-usage/core";
 import type { RawUsage, Settings, UsageSnapshot } from "@claude-usage/core";
 import { startSchedulers } from "./scheduler.js";
 import { deliverAlerts, postWebhook } from "./notify.js";
@@ -362,6 +363,7 @@ app.get("/api/me", (req, res) => {
   const runs = store.listAutopilotRuns(account.id, 1);
   res.json({
     connected: true,
+    accountId: account.id,
     source: account.source,
     display_name: account.display_name,
     window_schedule_hour: settings.autopilot.mode === "fixed" ? settings.autopilot.fixedHour : null,
@@ -376,6 +378,46 @@ app.get("/api/me", (req, res) => {
     unread: store.unreadCount(account.id),
     notifications: store.listNotifications(account.id, 5),
   });
+});
+
+app.get("/api/dashboard", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  const now = new Date();
+  const readings = store.snapshotsSince(account.id, new Date(now.getTime() - 90 * 60_000).toISOString())
+    .flatMap(({ fetchedAt, snapshot }) => {
+      const window = snapshot.fiveHour;
+      if (!window || window.pct == null) return [];
+      return [{ observedAt: Date.parse(fetchedAt), resetsAt: Date.parse(window.resetsAt), utilizationPct: window.pct * 100 }];
+    });
+  res.json({
+    accountId: account.id,
+    forecast: forecastQuota(readings, now.getTime()),
+    pings: store.getPingSettings(account.id),
+    weather: store.getWeather(account.id, now),
+  });
+});
+
+app.put("/api/dashboard/pings", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  const { fiveHourReset, usage80, weeklyReset } = req.body ?? {};
+  if (typeof fiveHourReset !== "boolean" || typeof usage80 !== "boolean" || typeof weeklyReset !== "boolean") {
+    return res.status(400).json({ error: "Expected three notification preferences" });
+  }
+  const pings = { fiveHourReset, usage80, weeklyReset };
+  store.savePingSettings(account.id, pings);
+  res.json(pings);
+});
+
+app.put("/api/dashboard/weather", (req, res) => {
+  const account = requireAccount(req, res);
+  if (!account) return;
+  const { tighter } = req.body ?? {};
+  if (typeof tighter !== "boolean") return res.status(400).json({ error: "Expected a vote" });
+  const now = new Date();
+  store.voteWeather(account.id, tighter, now);
+  res.json(store.getWeather(account.id, now));
 });
 
 // ---- settings ----

@@ -40,6 +40,7 @@ export type AutopilotMode = "off" | "fixed" | "autopilot";
 
 export interface Me {
   connected: boolean;
+  accountId?: string;
   /** "local": usage comes from the user's own machine; the server holds no Claude token. */
   source?: "oauth" | "local";
   display_name?: string | null;
@@ -171,7 +172,35 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
   return data as T;
 }
 
+export interface PingSettings {
+  fiveHourReset: boolean;
+  usage80: boolean;
+  weeklyReset: boolean;
+}
+
+interface Weather {
+  total: number;
+  tighter: number;
+  vote: boolean | null;
+}
+
+export interface DashboardData {
+  accountId: string;
+  forecast: {
+    resetsAt: number;
+    utilizationPct: number;
+    projectedCapAt: number | null;
+    percentagePointsPerHour: number | null;
+    confidence: "low" | "medium" | "high";
+  } | null;
+  pings: PingSettings;
+  weather: Weather;
+}
+
 export const api = {
+  dashboard: () => request<DashboardData>("GET", "/api/dashboard"),
+  savePings: (settings: PingSettings) => request<PingSettings>("PUT", "/api/dashboard/pings", settings),
+  voteWeather: (tighter: boolean) => request<Weather>("PUT", "/api/dashboard/weather", { tighter }),
   me: () => request<Me>("GET", "/api/me"),
   settings: () => request<{ settings: Settings }>("GET", "/api/settings"),
   saveSettings: (patch: unknown) => request<{ settings: Settings }>("PUT", "/api/settings", { settings: patch }),
