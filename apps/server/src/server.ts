@@ -14,6 +14,9 @@
  *                       that page back into this app)
  *   POLL_MINUTES        usage poll interval per account (default 10)
  *   DISABLE_SCHEDULERS  "1" = serve the app without polling/autopilot (demos, tests)
+ *   ANALYTICS_TOKEN     secret that unlocks /analytics and /api/analytics (header x-analytics-token)
+ *   ANALYTICS_ADMIN_IDS comma-separated account ids whose browser session may view analytics
+ *   ANALYTICS_RETENTION_DAYS page-view retention (default 90)
  */
 import express from "express";
 import path from "node:path";
@@ -43,6 +46,7 @@ import {
 import type { RawUsage, Settings, UsageSnapshot } from "@claude-usage/core";
 import { startSchedulers } from "./scheduler.js";
 import { deliverAlerts, postWebhook } from "./notify.js";
+import { ANALYTICS_PAGE } from "./analyticsPage.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const DATABASE_PATH = process.env.DATABASE_PATH ?? path.join(process.cwd(), "data", "claude-usage.db");
@@ -98,6 +102,8 @@ function verify(cookie: string | undefined): string | null {
  * account id is never enough to open it.
  */
 const ACCOUNTS_COOKIE = "cu_accounts";
+/** Anonymous per-browser-session id used only to count unique sessions in site analytics. */
+const ANALYTICS_COOKIE = "cu_sid";
 function signList(ids: string[]): string {
   const v = ids.join(",");
   return `${v}.${createHmac("sha256", SESSION_SECRET).update(`list:${v}`).digest("hex")}`;
@@ -137,7 +143,6 @@ app.use((req, res, next) => {
   if (!allowed) return res.status(403).json({ error: "cross-site request blocked" });
   next();
 });
-app.use(express.static(path.join(__dirname, "..", "..", "public")));
 app.use((req, _res, next) => {
   // cookie parsing without an extra dep
   const raw = req.headers.cookie ?? "";
@@ -148,6 +153,7 @@ app.use((req, _res, next) => {
     const value = v.join("=");
     if (k === "cu_session") (req as any).sessionAccountId = verify(value);
     if (k === OAUTH_COOKIE) (req as any).oauthState = value;
+    if (k === ANALYTICS_COOKIE && /^[a-f0-9]{32}$/.test(value)) (req as any).analyticsSessionId = value;
     if (k === ACCOUNTS_COOKIE) {
       let decoded = value;
       try {
@@ -160,6 +166,53 @@ app.use((req, _res, next) => {
   }
   next();
 });
+
+// ---- page-view analytics ----
+// Logs one row per HTML page load (not API calls, assets or the auth flow):
+// timestamp, path, referrer, user agent, an anonymous per-browser-session id
+// and the signed-in account if any. No IP addresses are stored.
+const ANALYTICS_RETENTION_DAYS = Math.max(1, Number(process.env.ANALYTICS_RETENTION_DAYS ?? 90) || 90);
+let lastAnalyticsPrune = 0;
+
+export function isPageView(req: express.Request): boolean {
+  if (req.method !== "GET") return false;
+  const p = req.path;
+  if (p.startsWith("/api/") || p.startsWith("/auth/") || p === "/analytics") return false;
+  if (path.extname(p) !== "") return false; // static assets (og.png, app.js, favicon...)
+  return String(req.headers.accept ?? "").includes("text/html");
+}
+
+app.use((req, res, next) => {
+  if (!isPageView(req)) return next();
+  try {
+    let sid = (req as any).analyticsSessionId as string | undefined;
+    if (!sid) {
+      sid = randomBytes(16).toString("hex");
+      // Session cookie (no Max-Age): a "session" ends when the browser closes.
+      res.append("set-cookie", `${ANALYTICS_COOKIE}=${sid}; HttpOnly; Path=/; SameSite=Lax${SECURE}`);
+    }
+    const accountId = ((req as any).sessionAccountId as string | null | undefined) ?? null;
+    const utm = typeof req.query.utm_source === "string" ? req.query.utm_source : null;
+    store.recordAnalyticsEvent({
+      path: req.path,
+      referrer: req.headers.referer ?? null,
+      userAgent: req.headers["user-agent"] ?? null,
+      sessionId: sid,
+      accountId: accountId && store.getAccount(accountId) ? accountId : null,
+      utmSource: utm,
+    });
+    const now = Date.now();
+    if (now - lastAnalyticsPrune > 3_600_000) {
+      lastAnalyticsPrune = now;
+      store.pruneAnalytics(new Date(now - ANALYTICS_RETENTION_DAYS * 86_400_000).toISOString());
+    }
+  } catch (err) {
+    console.error("[analytics] failed to record page view:", String(err)); // never break the page
+  }
+  next();
+});
+
+app.use(express.static(path.join(__dirname, "..", "..", "public")));
 
 // ---- OAuth (Claude platform code flow) ----
 // /auth/connect opens Claude's authorize page in a new tab and shows a form
@@ -557,6 +610,41 @@ app.get("/api/statusline", async (req, res) => {
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 
+// ---- analytics (owner only) ----
+const ANALYTICS_TOKEN = process.env.ANALYTICS_TOKEN ?? "";
+const ANALYTICS_ADMIN_IDS = new Set(
+  (process.env.ANALYTICS_ADMIN_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean)
+);
+/** Analytics are locked unless ANALYTICS_TOKEN or ANALYTICS_ADMIN_IDS is configured. */
+function canViewAnalytics(req: express.Request): boolean {
+  const token = String(req.headers["x-analytics-token"] ?? "");
+  if (ANALYTICS_TOKEN && token && safeEqual(token, ANALYTICS_TOKEN)) return true;
+  const id = (req as any).sessionAccountId as string | null | undefined;
+  return !!id && ANALYTICS_ADMIN_IDS.has(id);
+}
+
+app.get("/api/analytics", (req, res) => {
+  if (rateLimited(`analytics:${req.ip}`, 60, 60_000)) return res.status(429).json({ error: "slow down" });
+  if (!canViewAnalytics(req)) return res.status(403).json({ error: "analytics access denied" });
+  const days = 30;
+  const since = new Date(Date.now() - days * 86_400_000).toISOString();
+  let ownHost: string | null = null;
+  try {
+    ownHost = new URL(BASE_URL).host;
+  } catch {
+    ownHost = null;
+  }
+  res.setHeader("cache-control", "no-store");
+  res.json({ days, ...store.analyticsSummary(since, ownHost) });
+});
+
+app.get("/analytics", (_req, res) => {
+  res.setHeader("content-type", "text/html; charset=utf-8");
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("x-robots-tag", "noindex");
+  res.send(ANALYTICS_PAGE);
+});
+
 app.get("/terms", (_req, res) =>
   res.send(
     `<html><body style="font-family:system-ui;max-width:60ch;margin:2rem auto">
@@ -573,7 +661,9 @@ app.get("/privacy", (_req, res) =>
       <h1>Privacy Policy</h1>
       <p><strong>What we store:</strong> your OAuth access token, refresh token, account id, and the usage snapshots we fetch for you. Tokens are encrypted at rest (AES-256-GCM) with a key kept outside the database.</p>
       <p><strong>Why:</strong> we store your access token to fetch your usage data (every few minutes) so your dashboard stays current. Refresh tokens are required to keep access without re-login.</p>
-      <p><strong>Retention:</strong> usage snapshots are kept for the period you choose in Settings (180 days by default, or forever). Deleting your account from Settings removes all tokens, snapshots, alerts and autopilot history immediately.</p><p><strong>Alerts:</strong> if you add a webhook (Discord, Slack or any https endpoint), alert text is sent to that URL. Nothing else is shared.</p>
+      <p><strong>Retention:</strong> usage snapshots are kept for the period you choose in Settings (180 days by default, or forever). Deleting your account from Settings removes all tokens, snapshots, alerts and autopilot history immediately.</p>
+      <p><strong>Site analytics:</strong> when you load a page we log the time, the page path, the referring site, your browser's user-agent string, a random session id (a cookie that ends when you close the browser) and, if you are signed in, your account id. We do not store IP addresses. Page views are deleted after 90 days.</p>
+      <p><strong>Alerts:</strong> if you add a webhook (Discord, Slack or any https endpoint), alert text is sent to that URL. Nothing else is shared.</p>
       <p><strong>What we don't do:</strong> we don't read your conversations, don't send messages on your behalf (except the 1-token window-start requests you turn on with the scheduler or autopilot), and never sell data.</p>
       <p><a href="/">← back</a></p></body></html>`
   )

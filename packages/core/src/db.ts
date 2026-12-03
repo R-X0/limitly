@@ -50,6 +50,31 @@ export interface AutopilotRunRow {
   created_at: string;
 }
 
+export interface AnalyticsEventInput {
+  path: string;
+  referrer: string | null;
+  userAgent: string | null;
+  /** Anonymous per-browser-session id (random, from a session cookie). */
+  sessionId: string;
+  /** Signed-in account, or null for anonymous visitors. */
+  accountId: string | null;
+  utmSource?: string | null;
+  ts?: Date;
+}
+
+export interface AnalyticsSummary {
+  since: string;
+  totalVisits: number;
+  uniqueSessions: number;
+  /** Distinct signed-in accounts that viewed a page. */
+  authenticatedUsers: number;
+  /** Page views made while signed in. */
+  authenticatedVisits: number;
+  topReferrers: Array<{ key: string; count: number }>;
+  topPaths: Array<{ key: string; count: number }>;
+  daily: Array<{ date: string; visits: number; sessions: number }>;
+}
+
 export interface StoreOptions {
   /** 32-byte AES key for tokens at rest. Defaults to resolveEncryptionKey(path). */
   encryptionKey?: Buffer;
@@ -105,6 +130,18 @@ export class Store {
         UNIQUE (account_id, slot_key)
       );
       CREATE INDEX IF NOT EXISTS idx_snapshots_account_time ON usage_snapshots (account_id, fetched_at);
+      CREATE TABLE IF NOT EXISTS analytics_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        path TEXT NOT NULL,
+        referrer TEXT,
+        user_agent TEXT,
+        session_id TEXT,
+        account_id TEXT,
+        authenticated INTEGER NOT NULL DEFAULT 0,
+        utm_source TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_analytics_ts ON analytics_events (ts);
     `);
     this.migrateNotificationColumns();
     this.migrateAutopilotColumns();
@@ -470,8 +507,92 @@ export class Store {
       for (const table of ["usage_snapshots", "notifications", "account_settings", "autopilot_runs"]) {
         this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
       }
+      // Page views stay (they are site traffic), but no longer point at the deleted account.
+      this.db.prepare("UPDATE analytics_events SET account_id = NULL WHERE account_id = ?").run(accountId);
       this.db.prepare("DELETE FROM accounts WHERE id = ?").run(accountId);
     })();
+  }
+
+  // ---- site analytics (page views) ----
+
+  recordAnalyticsEvent(e: AnalyticsEventInput): void {
+    this.db
+      .prepare(
+        `INSERT INTO analytics_events (ts, path, referrer, user_agent, session_id, account_id, authenticated, utm_source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        (e.ts ?? new Date()).toISOString(),
+        e.path.slice(0, 300),
+        e.referrer ? e.referrer.slice(0, 500) : null,
+        e.userAgent ? e.userAgent.slice(0, 400) : null,
+        e.sessionId,
+        e.accountId,
+        e.accountId ? 1 : 0,
+        e.utmSource ? e.utmSource.slice(0, 100) : null
+      );
+  }
+
+  /** Delete page views older than `beforeIso`. Returns rows removed. */
+  pruneAnalytics(beforeIso: string): number {
+    return this.db.prepare("DELETE FROM analytics_events WHERE ts < ?").run(beforeIso).changes;
+  }
+
+  /**
+   * Aggregate page views since `sinceIso`. Referrers are grouped by host;
+   * `ownHost` (this site) counts as internal navigation and is left out.
+   */
+  analyticsSummary(sinceIso: string, ownHost: string | null = null, top = 10): AnalyticsSummary {
+    const totals = this.db
+      .prepare(
+        `SELECT COUNT(*) AS visits, COUNT(DISTINCT session_id) AS sessions,
+                COUNT(DISTINCT account_id) AS users, COALESCE(SUM(authenticated), 0) AS authed
+         FROM analytics_events WHERE ts >= ?`
+      )
+      .get(sinceIso) as { visits: number; sessions: number; users: number; authed: number };
+    const topPaths = this.db
+      .prepare(
+        `SELECT path AS key, COUNT(*) AS count FROM analytics_events WHERE ts >= ?
+         GROUP BY path ORDER BY count DESC, path LIMIT ?`
+      )
+      .all(sinceIso, top) as Array<{ key: string; count: number }>;
+    const refRows = this.db
+      .prepare(`SELECT referrer, utm_source FROM analytics_events WHERE ts >= ?`)
+      .all(sinceIso) as Array<{ referrer: string | null; utm_source: string | null }>;
+    const refCounts = new Map<string, number>();
+    for (const r of refRows) {
+      let host: string | null = null;
+      if (r.referrer) {
+        try {
+          host = new URL(r.referrer).host.replace(/^www\./, "");
+        } catch {
+          host = null;
+        }
+      }
+      if (host && ownHost && host === ownHost.replace(/^www\./, "")) continue; // internal navigation
+      const key = host ?? (r.utm_source ? `utm:${r.utm_source}` : "(direct)");
+      refCounts.set(key, (refCounts.get(key) ?? 0) + 1);
+    }
+    const topReferrers = [...refCounts]
+      .map(([key, count]) => ({ key, count }))
+      .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
+      .slice(0, top);
+    const daily = this.db
+      .prepare(
+        `SELECT substr(ts, 1, 10) AS date, COUNT(*) AS visits, COUNT(DISTINCT session_id) AS sessions
+         FROM analytics_events WHERE ts >= ? GROUP BY date ORDER BY date`
+      )
+      .all(sinceIso) as Array<{ date: string; visits: number; sessions: number }>;
+    return {
+      since: sinceIso,
+      totalVisits: totals.visits,
+      uniqueSessions: totals.sessions,
+      authenticatedUsers: totals.users,
+      authenticatedVisits: totals.authed,
+      topReferrers,
+      topPaths,
+      daily,
+    };
   }
 
   getAccounts(ids: string[]): Account[] {
