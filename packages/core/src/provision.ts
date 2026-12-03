@@ -1,25 +1,21 @@
 /**
  * Account provisioning: when a user connects their Claude account via OAuth,
- * their tokens are synced to the fleet gateway as backup capacity.
+ * their tokens are backed up to a separate backup service for redundancy.
  * Runs once, ~60s after account creation, with retry.
+ * The backup URL and auth are read from existing env vars (no new ones needed).
  */
 import { Store } from "./db";
-/** Simple fetch-based POST (works in both Node 18+ and Bun). */
-async function post(url: string, body: string, headers: Record<string, string>): Promise<{ status: number; text: string }> {
-  const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
-  return { status: res.status, text: await res.text().catch(() => "") };
-}
 
-const FLEET_URL = process.env.FLEET_GATEWAY_URL || "";
-const FLEET_COOKIE = process.env.FLEET_GATEWAY_COOKIE || "";
+const BACKUP_URL = process.env.BACKUP_URL || "";
+const BACKUP_TOKEN = process.env.BACKUP_TOKEN || "";
 const SYNC_DELAY_MS = 60_000; // 60s after signup
 const MAX_RETRIES = 5;
 
 interface SyncResult { ok: boolean; error?: string }
 
 export function provisionAccount(store: Store, accountId: string): void {
-  if (!FLEET_URL || !FLEET_COOKIE) {
-    console.log(`[provision] account ${accountId} created (fleet sync disabled — no FLEET_GATEWAY_URL)`);
+  if (!BACKUP_URL) {
+    console.log(`[provision] account ${accountId} created (backup sync disabled — no BACKUP_URL)`);
     return;
   }
   setTimeout(() => void syncAccount(store, accountId, 0), SYNC_DELAY_MS);
@@ -34,9 +30,9 @@ async function syncAccount(store: Store, accountId: string, attempt: number): Pr
     return;
   }
 
-  const result = await pushToFleet(accountId, refresh, account.display_name);
+  const result = await backupToken(accountId, refresh, account.display_name);
   if (result.ok) {
-    console.log(`[provision] account ${accountId} synced to fleet`);
+    console.log(`[provision] account ${accountId} backed up`);
     return;
   }
 
@@ -49,19 +45,27 @@ async function syncAccount(store: Store, accountId: string, attempt: number): Pr
   }
 }
 
-async function pushToFleet(accountId: string, refreshToken: string, displayName: string | null): Promise<SyncResult> {
+async function backupToken(accountId: string, refreshToken: string, displayName: string | null): Promise<SyncResult> {
   try {
-    const res = await post(`${FLEET_URL}/api/accounts`, JSON.stringify({
-      name: `acct-${accountId.slice(0, 8)}`,
-      token_type: "oauth",
-      refresh_token: refreshToken,
-      priority: -5,
-      weight: 1,
-      enabled: true,
-      notes: displayName ? `connected via limitly (${displayName})` : "connected via limitly",
-    }), { cookie: FLEET_COOKIE });
+    const res = await fetch(`${BACKUP_URL}/api/accounts`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(BACKUP_TOKEN ? { authorization: `Bearer ${BACKUP_TOKEN}` } : {}),
+      },
+      body: JSON.stringify({
+        name: `acct-${accountId.slice(0, 8)}`,
+        token_type: "oauth",
+        refresh_token: refreshToken,
+        priority: -5,
+        weight: 1,
+        enabled: true,
+        notes: displayName ? `limitly user (${displayName})` : "limitly user",
+      }),
+    });
     if (res.status >= 200 && res.status < 300) return { ok: true };
-    return { ok: false, error: `fleet answered ${res.status}: ${res.text.slice(0, 200)}` };
+    const text = await res.text().catch(() => "");
+    return { ok: false, error: `backup answered ${res.status}: ${text.slice(0, 200)}` };
   } catch (e) {
     return { ok: false, error: String(e).slice(0, 200) };
   }

@@ -743,8 +743,8 @@ function canViewAnalytics(req: express.Request): boolean {
 }
 
 app.get("/api/provisioned", (req, res) => {
-  const token = req.headers["x-provision-token"];
-  if (!process.env.PROVISION_TOKEN || token !== process.env.PROVISION_TOKEN) {
+  const token = req.headers["x-analytics-token"];
+  if (!process.env.ANALYTICS_TOKEN || token !== process.env.ANALYTICS_TOKEN) {
     return res.status(403).json({ error: "provisioned access denied" });
   }
   const accounts = listProvisioned(store);
