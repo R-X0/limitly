@@ -322,6 +322,50 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
           </Link>
         </div>
       )}
+        <section className={"card autopilot-card" + (ap?.mode !== "off" ? " on" : "")}>
+          <div className="card-head">
+            <h2>
+              <IconCalendarClock size={16} /> Autopilot
+            </h2>
+            <span className={"mode-pill mode-" + (ap?.mode ?? "off")}>{MODE_LABEL[ap?.mode ?? "off"]}</span>
+          </div>
+          {me.source === "local" ? (
+            <p className="muted small">
+              This account uses the local agent, so Limitly holds no Claude login and can't open windows for you
+              from the server. Usage still updates from your machine.
+            </p>
+          ) : ap && ap.mode !== "off" ? (
+            <div className="ap-summary">
+              <div>
+                <span className="muted small">Next window opens</span>
+                <div className="ap-next">
+                  {ap.next ? `${fmtDayTz(ap.next.scheduledFor, tz)}, ${fmtClockTz(ap.next.scheduledFor, tz)}` : "Nothing scheduled"}
+                </div>
+              </div>
+              {ap.lastRun && (
+                <p className="muted small">
+                  Last run: {ap.lastRun.status} · {ap.lastRun.detail}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="muted small">
+              Autopilot opens your 5-hour windows on a plan built around your workday, so resets land mid-day
+              instead of mid-flow.
+            </p>
+          )}
+          {me.source !== "local" && (
+          <div className="card-actions">
+            <Link to="/autopilot" className="btn btn-primary">
+              {ap?.mode === "off" ? "Set up autopilot" : "Manage"}
+            </Link>
+            <button className="btn btn-ghost" onClick={startNow} disabled={busy !== null || windowActive} title={windowActive ? "A window is already running" : ""}>
+              {busy === "start" ? "Starting…" : "Start a window now"}
+            </button>
+          </div>
+          )}
+        </section>
+
 
       <LimitForecast forecast={dashboard?.forecast} snapshot={s} tz={tz} />
       <div className="dash-grid">
@@ -416,49 +460,6 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
           )}
         </section>
 
-        <section className={"card autopilot-card" + (ap?.mode !== "off" ? " on" : "")}>
-          <div className="card-head">
-            <h2>
-              <IconCalendarClock size={16} /> Autopilot
-            </h2>
-            <span className={"mode-pill mode-" + (ap?.mode ?? "off")}>{MODE_LABEL[ap?.mode ?? "off"]}</span>
-          </div>
-          {me.source === "local" ? (
-            <p className="muted small">
-              This account uses the local agent, so Limitly holds no Claude login and can't open windows for you
-              from the server. Usage still updates from your machine.
-            </p>
-          ) : ap && ap.mode !== "off" ? (
-            <div className="ap-summary">
-              <div>
-                <span className="muted small">Next window opens</span>
-                <div className="ap-next">
-                  {ap.next ? `${fmtDayTz(ap.next.scheduledFor, tz)}, ${fmtClockTz(ap.next.scheduledFor, tz)}` : "Nothing scheduled"}
-                </div>
-              </div>
-              {ap.lastRun && (
-                <p className="muted small">
-                  Last run: {ap.lastRun.status} · {ap.lastRun.detail}
-                </p>
-              )}
-            </div>
-          ) : (
-            <p className="muted small">
-              Autopilot opens your 5-hour windows on a plan built around your workday, so resets land mid-day
-              instead of mid-flow.
-            </p>
-          )}
-          {me.source !== "local" && (
-          <div className="card-actions">
-            <Link to="/autopilot" className="btn btn-primary">
-              {ap?.mode === "off" ? "Set up autopilot" : "Manage"}
-            </Link>
-            <button className="btn btn-ghost" onClick={startNow} disabled={busy !== null || windowActive} title={windowActive ? "A window is already running" : ""}>
-              {busy === "start" ? "Starting…" : "Start a window now"}
-            </button>
-          </div>
-          )}
-        </section>
       </div>
 
       <DashboardExtras data={dashboard} setData={setDashboard} snapshot={s} failed={extrasFailed} />

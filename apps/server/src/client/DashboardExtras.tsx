@@ -169,7 +169,7 @@ export function DashboardExtras({ data, setData, snapshot, failed }: {
           </div>
           <p className="muted small card-note" aria-live="polite">
             {weather?.total ? `${Math.round(100 * weather.tighter / weather.total)}% of users say limits feel tighter this week`
-              : weather ? "No votes this week yet." : ""}
+              : weather ? "Be the first to vote." : ""}
           </p>
         </section>
       </div>
