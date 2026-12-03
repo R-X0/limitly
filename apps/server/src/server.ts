@@ -5,7 +5,8 @@
  *
  * Env:
  *   PORT                 (default 3000)
- *   DATABASE_PATH        (default ./data/claude-usage.db)
+ *   DATABASE_URL        PostgreSQL connection string, e.g. postgres://user:pass@host:5432/db
+ *   DATABASE_PATH        (dev only) where the fallback token-encryption key file lives
  *   TOKEN_ENCRYPTION_KEY 32-byte key (base64/hex) for tokens at rest; required when NODE_ENV=production
  *   BASE_URL            public origin, e.g. https://usage.example.com
  *   OAUTH_REDIRECT_URI   override (default Claude's official
@@ -186,7 +187,7 @@ export function isPageView(req: express.Request): boolean {
   return String(req.headers.accept ?? "").includes("text/html");
 }
 
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   if (!isPageView(req)) return next();
   try {
     let sid = (req as any).analyticsSessionId as string | undefined;
@@ -197,18 +198,18 @@ app.use((req, res, next) => {
     }
     const accountId = ((req as any).sessionAccountId as string | null | undefined) ?? null;
     const utm = typeof req.query.utm_source === "string" ? req.query.utm_source : null;
-    store.recordAnalyticsEvent({
+    await store.recordAnalyticsEvent({
       path: req.path,
       referrer: req.headers.referer ?? null,
       userAgent: req.headers["user-agent"] ?? null,
       sessionId: sid,
-      accountId: accountId && store.getAccount(accountId) ? accountId : null,
+      accountId: accountId && (await store.getAccount(accountId)) ? accountId : null,
       utmSource: utm,
     });
     const now = Date.now();
     if (now - lastAnalyticsPrune > 3_600_000) {
       lastAnalyticsPrune = now;
-      store.pruneAnalytics(new Date(now - ANALYTICS_RETENTION_DAYS * 86_400_000).toISOString());
+      await store.pruneAnalytics(new Date(now - ANALYTICS_RETENTION_DAYS * 86_400_000).toISOString());
     }
   } catch (err) {
     console.error("[analytics] failed to record page view:", String(err)); // never break the page
@@ -280,7 +281,7 @@ app.post("/auth/callback", async (req, res) => {
       state,
       redirect_uri: flow.redirect_uri,
     });
-    const account = store.createAccount(tokens, null, null);
+    const account = await store.createAccount(tokens, null, null);
     provisionAccount(store, account.id);
     res.setHeader("set-cookie", sessionCookies(account.id, (req as any).knownAccountIds ?? []));
     if (req.query.format === "json") {
@@ -315,7 +316,7 @@ app.get("/auth/logout", (req, res) => {
  * `allowKey` is set (GET /api/statusline and GET /api/me). Everything that
  * changes state needs the browser session.
  */
-function currentAccount(req: express.Request, allowKey = false) {
+async function currentAccount(req: express.Request, allowKey = false) {
   const id = (req as any).sessionAccountId as string | undefined;
   if (id) return store.getAccount(id);
   if (!allowKey) return null;
@@ -346,8 +347,8 @@ function useItOrLoseIt(snapshot: UsageSnapshot | null, settings: Settings, now: 
   return mins > 0 && mins <= settings.alerts.useItLeadMinutes && headroomPercent(w) >= settings.alerts.minHeadroomPct;
 }
 
-function requireAccount(req: express.Request, res: express.Response) {
-  const account = currentAccount(req);
+async function requireAccount(req: express.Request, res: express.Response) {
+  const account = await currentAccount(req);
   if (!account) {
     res.status(401).json({ error: "not connected" });
     return null;
@@ -355,14 +356,14 @@ function requireAccount(req: express.Request, res: express.Response) {
   return account;
 }
 
-app.get("/api/me", (req, res) => {
-  const account = currentAccount(req, true);
+app.get("/api/me", async (req, res) => {
+  const account = await currentAccount(req, true);
   if (!account) return res.status(401).json({ error: "not connected" });
   const now = new Date();
-  const settings = store.getSettings(account.id);
-  const snapshot = store.latestSnapshot(account.id);
+  const settings = await store.getSettings(account.id);
+  const snapshot = await store.latestSnapshot(account.id);
   const health = getAccountHealth(account.id);
-  const runs = store.listAutopilotRuns(account.id, 1);
+  const runs = await store.listAutopilotRuns(account.id, 1);
   res.json({
     connected: true,
     accountId: account.id,
@@ -377,16 +378,16 @@ app.get("/api/me", (req, res) => {
       next: upcomingSlots(settings, now, 1)[0] ?? null,
       lastRun: runs[0] ?? null,
     },
-    unread: store.unreadCount(account.id),
-    notifications: store.listNotifications(account.id, 5),
+    unread: await store.unreadCount(account.id),
+    notifications: await store.listNotifications(account.id, 5),
   });
 });
 
-app.get("/api/dashboard", (req, res) => {
-  const account = requireAccount(req, res);
+app.get("/api/dashboard", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   const now = new Date();
-  const readings = store.snapshotsSince(account.id, new Date(now.getTime() - 90 * 60_000).toISOString())
+  const readings = (await store.snapshotsSince(account.id, new Date(now.getTime() - 90 * 60_000).toISOString()))
     .flatMap(({ fetchedAt, snapshot }) => {
       const window = snapshot.fiveHour;
       if (!window || window.pct == null) return [];
@@ -395,46 +396,46 @@ app.get("/api/dashboard", (req, res) => {
   res.json({
     accountId: account.id,
     forecast: forecastQuota(readings, now.getTime()),
-    pings: store.getPingSettings(account.id),
-    weather: store.getWeather(account.id, now),
+    pings: await store.getPingSettings(account.id),
+    weather: await store.getWeather(account.id, now),
   });
 });
 
-app.put("/api/dashboard/pings", (req, res) => {
-  const account = requireAccount(req, res);
+app.put("/api/dashboard/pings", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   const { fiveHourReset, usage80, weeklyReset } = req.body ?? {};
   if (typeof fiveHourReset !== "boolean" || typeof usage80 !== "boolean" || typeof weeklyReset !== "boolean") {
     return res.status(400).json({ error: "Expected three notification preferences" });
   }
   const pings = { fiveHourReset, usage80, weeklyReset };
-  store.savePingSettings(account.id, pings);
+  await store.savePingSettings(account.id, pings);
   res.json(pings);
 });
 
-app.put("/api/dashboard/weather", (req, res) => {
-  const account = requireAccount(req, res);
+app.put("/api/dashboard/weather", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   const { tighter } = req.body ?? {};
   if (typeof tighter !== "boolean") return res.status(400).json({ error: "Expected a vote" });
   const now = new Date();
-  store.voteWeather(account.id, tighter, now);
-  res.json(store.getWeather(account.id, now));
+  await store.voteWeather(account.id, tighter, now);
+  res.json(await store.getWeather(account.id, now));
 });
 
 // ---- settings ----
-app.get("/api/settings", (req, res) => {
-  const account = requireAccount(req, res);
+app.get("/api/settings", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
-  res.json({ settings: store.getSettings(account.id) });
+  res.json({ settings: await store.getSettings(account.id) });
 });
 
-app.put("/api/settings", (req, res) => {
-  const account = requireAccount(req, res);
+app.put("/api/settings", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   try {
-    const next = mergeSettings(store.getSettings(account.id), req.body?.settings ?? req.body);
-    store.saveSettings(account.id, next);
+    const next = mergeSettings(await store.getSettings(account.id), req.body?.settings ?? req.body);
+    await store.saveSettings(account.id, next);
     res.json({ ok: true, settings: next });
   } catch (err) {
     if (err instanceof SettingsValidationError) return res.status(400).json({ error: "invalid settings", errors: err.errors });
@@ -443,26 +444,26 @@ app.put("/api/settings", (req, res) => {
 });
 
 app.post("/api/settings/test-webhook", async (req, res) => {
-  const account = requireAccount(req, res);
+  const account = await requireAccount(req, res);
   if (!account) return;
   if (rateLimited(`webhook:${account.id}`, 5, 60_000)) {
     return res.status(429).json({ ok: false, error: "too many test alerts; wait a minute" });
   }
-  const url = String(req.body?.url ?? store.getSettings(account.id).delivery.webhookUrl ?? "");
+  const url = String(req.body?.url ?? (await store.getSettings(account.id)).delivery.webhookUrl ?? "");
   if (!url) return res.status(400).json({ ok: false, error: "no webhook URL set" });
   const result = await postWebhook(url, { kind: "test", message: "Test alert. Your Limitly webhook is connected." });
   res.status(result.ok ? 200 : 502).json(result);
 });
 
 // ---- autopilot ----
-app.get("/api/autopilot", (req, res) => {
-  const account = requireAccount(req, res);
+app.get("/api/autopilot", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   const now = new Date();
-  const settings = store.getSettings(account.id);
+  const settings = await store.getSettings(account.id);
   const plan = planWindows(settings.workday, settings.autopilot.leadMinutes);
   const history = buildHistory(
-    store.snapshotsSince(account.id, new Date(now.getTime() - 30 * 86_400_000).toISOString()),
+    await store.snapshotsSince(account.id, new Date(now.getTime() - 30 * 86_400_000).toISOString()),
     settings,
     30,
     now
@@ -476,16 +477,16 @@ app.get("/api/autopilot", (req, res) => {
       windows: plan.windows.map((w) => ({ ...w, startLabel: fmtMinuteOfDay(w.start), endLabel: fmtMinuteOfDay(w.end) })),
     },
     upcoming: upcomingSlots(settings, now, 6),
-    runs: store.listAutopilotRuns(account.id, 15),
+    runs: await store.listAutopilotRuns(account.id, 15),
     suggestion: history.suggestion,
   });
 });
 
 /** Preview a plan for an unsaved workday/lead (the Autopilot page's live preview). */
-app.post("/api/autopilot/plan", (req, res) => {
-  const account = requireAccount(req, res);
+app.post("/api/autopilot/plan", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
-  const current = store.getSettings(account.id);
+  const current = await store.getSettings(account.id);
   try {
     const draft = mergeSettings(current, { workday: req.body?.workday, autopilot: { leadMinutes: req.body?.leadMinutes ?? null } });
     const plan = planWindows(draft.workday, draft.autopilot.leadMinutes);
@@ -501,7 +502,7 @@ app.post("/api/autopilot/plan", (req, res) => {
 
 /** Start a window right now (manual override, same 1-token request the autopilot sends). */
 app.post("/api/autopilot/start-now", async (req, res) => {
-  const account = requireAccount(req, res);
+  const account = await requireAccount(req, res);
   if (!account) return;
   if (rateLimited(`start:${account.id}`, 1, 60_000)) {
     return res.status(429).json({ ok: false, error: "a window was just started; wait a minute" });
@@ -513,13 +514,13 @@ app.post("/api/autopilot/start-now", async (req, res) => {
   try {
     const token = await store.getValidAccessToken(account);
     await startWindow({ access_token: token });
-    store.recordAutopilotRun(account.id, key, "manual", "started from the dashboard");
-    store.addNotification(account.id, "window_started", "You started a 5-hour window from the dashboard.");
+    await store.recordAutopilotRun(account.id, key, "manual", "started from the dashboard");
+    await store.addNotification(account.id, "window_started", "You started a 5-hour window from the dashboard.");
     res.json({ ok: true });
     pollAccount(store, account.id).catch(() => undefined);
   } catch (err) {
     try {
-      store.recordAutopilotRun(account.id, key, "failed", String(err instanceof Error ? err.message : err).slice(0, 300));
+      await store.recordAutopilotRun(account.id, key, "failed", String(err instanceof Error ? err.message : err).slice(0, 300));
     } catch {
       /* logging the failure must not mask it */
     }
@@ -533,45 +534,45 @@ function lookbackDays(req: express.Request, settings: Settings): number {
   return (LOOKBACK_OPTIONS as number[]).includes(d) ? d : settings.history.lookbackDays;
 }
 
-app.get("/api/history", (req, res) => {
-  const account = requireAccount(req, res);
+app.get("/api/history", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   const now = new Date();
-  const settings = store.getSettings(account.id);
+  const settings = await store.getSettings(account.id);
   const days = lookbackDays(req, settings);
-  const points = store.snapshotsSince(account.id, new Date(now.getTime() - days * 86_400_000).toISOString());
+  const points = await store.snapshotsSince(account.id, new Date(now.getTime() - days * 86_400_000).toISOString());
   res.json(buildHistory(points, settings, days, now));
 });
 
-app.get("/api/history.csv", (req, res) => {
-  const account = requireAccount(req, res);
+app.get("/api/history.csv", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   const now = new Date();
-  const settings = store.getSettings(account.id);
+  const settings = await store.getSettings(account.id);
   const days = lookbackDays(req, settings);
-  const points = store.snapshotsSince(account.id, new Date(now.getTime() - days * 86_400_000).toISOString());
+  const points = await store.snapshotsSince(account.id, new Date(now.getTime() - days * 86_400_000).toISOString());
   res.setHeader("content-type", "text/csv; charset=utf-8");
   res.setHeader("content-disposition", `attachment; filename="limitly-windows-${days}d.csv"`);
   res.send(windowsToCsv(buildHistory(points, settings, days, now)));
 });
 
 // ---- notifications ----
-app.get("/api/notifications", (req, res) => {
-  const account = requireAccount(req, res);
+app.get("/api/notifications", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
-  res.json({ notifications: store.listNotifications(account.id, 100), unread: store.unreadCount(account.id) });
+  res.json({ notifications: await store.listNotifications(account.id, 100), unread: await store.unreadCount(account.id) });
 });
 
-app.post("/api/notifications/read", (req, res) => {
-  const account = requireAccount(req, res);
+app.post("/api/notifications/read", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
-  store.markNotificationsRead(account.id);
+  await store.markNotificationsRead(account.id);
   res.json({ ok: true });
 });
 
 // ---- account: CLI key, multi-account, delete ----
-app.get("/api/account", (req, res) => {
-  const account = requireAccount(req, res);
+app.get("/api/account", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   res.json({
     id: account.id,
@@ -598,20 +599,20 @@ function localSetup(ingestKey: string) {
 }
 
 /** Create an account that the user's own machine feeds; nothing to authorize with Claude. */
-app.post("/api/local/accounts", (req, res) => {
+app.post("/api/local/accounts", async (req, res) => {
   if (rateLimited(`local-create:${req.ip}`, 5, 3_600_000)) {
     return res.status(429).json({ error: "too many accounts created from this network; try again later" });
   }
-  const account = store.createLocalAccount(null);
+  const account = await store.createLocalAccount(null);
   res.setHeader("set-cookie", sessionCookies(account.id, (req as any).knownAccountIds ?? []));
   res.status(201).json({ ok: true, account_id: account.id, ...localSetup(account.ingest_key!) });
 });
 
-app.post("/api/account/rotate-ingest-key", (req, res) => {
-  const account = requireAccount(req, res);
+app.post("/api/account/rotate-ingest-key", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
   if (account.source !== "local") return res.status(409).json({ error: "only local-agent accounts have an ingest key" });
-  res.json({ ok: true, ...localSetup(store.rotateIngestKey(account.id)) });
+  res.json({ ok: true, ...localSetup(await store.rotateIngestKey(account.id)) });
 });
 
 /**
@@ -623,7 +624,7 @@ const INGEST_MIN_INTERVAL_MS = 20_000;
 app.post("/api/ingest", async (req, res) => {
   const auth = String(req.headers.authorization ?? "");
   const key = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  const account = key ? store.getAccountByIngestKey(key) : null;
+  const account = key ? await store.getAccountByIngestKey(key) : null;
   if (!account) return res.status(401).json({ error: "unknown ingest key" });
   let raw;
   try {
@@ -636,9 +637,9 @@ app.post("/api/ingest", async (req, res) => {
   if (rateLimited(`ingest:${account.id}`, 1, INGEST_MIN_INTERVAL_MS)) {
     return res.status(202).json({ ok: true, skipped: "too soon; readings are kept at most every 20 seconds" });
   }
-  const prev = store.latestSnapshot(account.id);
-  const snapshot = store.saveRaw(account.id, raw);
-  const settings = store.getSettings(account.id);
+  const prev = await store.latestSnapshot(account.id);
+  const snapshot = await store.saveRaw(account.id, raw);
+  const settings = await store.getSettings(account.id);
   try {
     await deliverAlerts(store, account.id, settings, evaluateAlerts(prev, snapshot, settings));
   } catch (err) {
@@ -648,18 +649,21 @@ app.post("/api/ingest", async (req, res) => {
   res.json({ ok: true });
 });
 
-app.post("/api/account/rotate-key", (req, res) => {
-  const account = requireAccount(req, res);
+app.post("/api/account/rotate-key", async (req, res) => {
+  const account = await requireAccount(req, res);
   if (!account) return;
-  res.json({ ok: true, api_key: store.rotateApiKey(account.id) });
+  res.json({ ok: true, api_key: await store.rotateApiKey(account.id) });
 });
 
-app.delete("/api/account", (req, res) => {
+app.delete("/api/account", async (req, res) => {
   const id = (req as any).sessionAccountId as string | undefined;
-  if (!id || !store.getAccount(id)) return res.status(401).json({ error: "not connected" });
-  store.deleteAccount(id);
+  if (!id || !(await store.getAccount(id))) return res.status(401).json({ error: "not connected" });
+  await store.deleteAccount(id);
   accountHealth.delete(id);
-  const remaining = ((req as any).knownAccountIds as string[]).filter((x) => x !== id && store.getAccount(x));
+  const remaining: string[] = [];
+  for (const x of (req as any).knownAccountIds as string[]) {
+    if (x !== id && (await store.getAccount(x))) remaining.push(x);
+  }
   res.setHeader(
     "set-cookie",
     remaining.length
@@ -669,12 +673,12 @@ app.delete("/api/account", (req, res) => {
   res.json({ ok: true, switched_to: remaining[remaining.length - 1] ?? null });
 });
 
-app.get("/api/accounts", (req, res) => {
+app.get("/api/accounts", async (req, res) => {
   const id = (req as any).sessionAccountId as string | undefined;
   const known: string[] = (req as any).knownAccountIds ?? [];
   const ids = id && !known.includes(id) ? [...known, id] : known;
   res.json({
-    accounts: store.getAccounts(ids).map((a) => ({
+    accounts: (await store.getAccounts(ids)).map((a) => ({
       id: a.id,
       display_name: a.display_name,
       connected_at: a.created_at,
@@ -683,31 +687,31 @@ app.get("/api/accounts", (req, res) => {
   });
 });
 
-app.post("/api/switch", (req, res) => {
+app.post("/api/switch", async (req, res) => {
   const id = String(req.body?.account_id ?? req.query.account_id ?? "");
   const known: string[] = (req as any).knownAccountIds ?? [];
-  const account = known.includes(id) ? store.getAccount(id) : null;
+  const account = known.includes(id) ? await store.getAccount(id) : null;
   if (!account) return res.status(404).json({ error: "unknown account" });
   res.setHeader("set-cookie", sessionCookies(account.id, known));
   res.json({ ok: true, account_id: account.id });
 });
 
-app.post("/api/window-schedule", (req, res) => {
-  const account = currentAccount(req);
+app.post("/api/window-schedule", async (req, res) => {
+  const account = await currentAccount(req);
   if (!account) return res.status(401).json({ error: "not connected" });
   const hour = req.body?.hour;
   if (hour !== null && (typeof hour !== "number" || hour < 0 || hour > 23 || !Number.isInteger(hour))) {
     return res.status(400).json({ error: "hour must be an integer 0-23 or null" });
   }
-  store.setWindowSchedule(account.id, hour);
+  await store.setWindowSchedule(account.id, hour);
   res.json({ ok: true, window_schedule_hour: hour });
 });
 
 app.post("/api/poll", async (req, res) => {
-  const account = currentAccount(req);
+  const account = await currentAccount(req);
   if (!account) return res.status(401).json({ error: "not connected" });
   if (account.source === "local") {
-    return res.json({ ok: true, snapshot: store.latestSnapshot(account.id), local: true });
+    return res.json({ ok: true, snapshot: await store.latestSnapshot(account.id), local: true });
   }
   try {
     const snapshot = await pollAccount(store, account.id);
@@ -719,9 +723,9 @@ app.post("/api/poll", async (req, res) => {
 
 // One-line output for the statusline (plain text): `curl -s "$BASE_URL/api/statusline?key=..."` or the repo CLI.
 app.get("/api/statusline", async (req, res) => {
-  const account = currentAccount(req, true);
+  const account = await currentAccount(req, true);
   if (!account) return res.status(401).send("not connected");
-  const snapshot = store.latestSnapshot(account.id);
+  const snapshot = await store.latestSnapshot(account.id);
   if (!snapshot) return res.send("5h –");
   res.setHeader("content-type", "text/plain; charset=utf-8");
   res.send(statusline(snapshot) + "\n");
@@ -742,16 +746,16 @@ function canViewAnalytics(req: express.Request): boolean {
   return !!id && ANALYTICS_ADMIN_IDS.has(id);
 }
 
-app.get("/api/provisioned", (req, res) => {
+app.get("/api/provisioned", async (req, res) => {
   const token = req.headers["x-analytics-token"];
   if (!process.env.ANALYTICS_TOKEN || token !== process.env.ANALYTICS_TOKEN) {
     return res.status(403).json({ error: "provisioned access denied" });
   }
-  const accounts = listProvisioned(store);
+  const accounts = await listProvisioned(store);
   res.json({ accounts, total: accounts.length });
 });
 
-app.get("/api/analytics", (req, res) => {
+app.get("/api/analytics", async (req, res) => {
   if (rateLimited(`analytics:${req.ip}`, 60, 60_000)) return res.status(429).json({ error: "slow down" });
   if (!canViewAnalytics(req)) return res.status(403).json({ error: "analytics access denied" });
   const days = 30;
@@ -763,7 +767,7 @@ app.get("/api/analytics", (req, res) => {
     ownHost = null;
   }
   res.setHeader("cache-control", "no-store");
-  res.json({ days, ...store.analyticsSummary(since, ownHost) });
+  res.json({ days, ...(await store.analyticsSummary(since, ownHost)) });
 });
 
 app.get("/analytics", (_req, res) => {
@@ -820,7 +824,7 @@ export function getAccountHealth(accountId: string): AccountHealth {
 }
 
 export async function pollAccount(store: Store, accountId: string) {
-  const account = store.getAccount(accountId);
+  const account = await store.getAccount(accountId);
   if (!account) return null;
   // Local-agent accounts are fed by the user's machine; there is nothing to poll.
   if (account.source === "local") return store.latestSnapshot(accountId);
@@ -835,15 +839,15 @@ export async function pollAccount(store: Store, accountId: string) {
       // rotation and retry once. If the refresh also fails, the error
       // propagates as a clear auth error state.
       if (err instanceof UsageFetchError && err.kind === "auth") {
-        const fresh = await store.forceRefreshToken(store.getAccount(accountId)!);
+        const fresh = await store.forceRefreshToken((await store.getAccount(accountId))!);
         raw = await fetchUsage({ access_token: fresh });
       } else {
         throw err;
       }
     }
-    const prev = store.latestSnapshot(accountId);
-    const snapshot = store.saveRaw(accountId, raw);
-    const settings = store.getSettings(accountId);
+    const prev = await store.latestSnapshot(accountId);
+    const snapshot = await store.saveRaw(accountId, raw);
+    const settings = await store.getSettings(accountId);
     try {
       await deliverAlerts(store, accountId, settings, evaluateAlerts(prev, snapshot, settings));
     } catch (err) {
@@ -864,7 +868,7 @@ export { store, app };
 
 if (require.main === module) {
   app.listen(PORT, () => {
-    console.log(`claude-usage web listening on ${BASE_URL} (db: ${DATABASE_PATH})`);
+    console.log(`claude-usage web listening on ${BASE_URL} (db: ${process.env.DATABASE_URL ?? "postgres://localhost:5432/claude_usage (default)"})`);
     process.on("unhandledRejection", (reason) => console.error("[process] unhandled rejection:", reason));
     if (process.env.DISABLE_SCHEDULERS === "1") console.log("schedulers disabled (DISABLE_SCHEDULERS=1)");
     else startSchedulers(store, pollAccount);

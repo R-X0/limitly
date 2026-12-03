@@ -1,27 +1,18 @@
-import { test } from "node:test";
+import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { randomBytes } from "node:crypto";
-import Database from "better-sqlite3";
 import { Store } from "../src/db.js";
 import { decryptToken, encryptToken, isEncrypted, parseKey, resolveEncryptionKey } from "../src/tokenCrypto.js";
+import { newDatabaseUrl, sql, startPostgres, stopPostgres } from "./testdb.js";
 
-function tmpDb(): { dir: string; file: string } {
-  const dir = mkdtempSync(path.join(tmpdir(), "cu-crypto-"));
-  return { dir, file: path.join(dir, "t.db") };
+const KEY = randomBytes(32);
+
+async function rawTokens(url: string): Promise<{ access_token: string; refresh_token: string }[]> {
+  return sql<{ access_token: string; refresh_token: string }>(url, "SELECT access_token, refresh_token FROM accounts");
 }
 
-function rawTokens(file: string): { access_token: string; refresh_token: string }[] {
-  const db = new Database(file, { readonly: true });
-  const rows = db.prepare("SELECT access_token, refresh_token FROM accounts").all() as {
-    access_token: string;
-    refresh_token: string;
-  }[];
-  db.close();
-  return rows;
-}
+before(() => startPostgres());
+after(() => stopPostgres());
 
 test("encrypt/decrypt round-trip, unique IV per value", () => {
   const key = randomBytes(32);
@@ -50,53 +41,49 @@ test("resolveEncryptionKey requires the env var in production", () => {
   assert.equal(resolveEncryptionKey("/nonexistent/x.db", { NODE_ENV: "production", TOKEN_ENCRYPTION_KEY: k }).toString("base64"), k);
 });
 
-test("Store writes tokens encrypted and reads them back decrypted", () => {
-  const { dir, file } = tmpDb();
+test("Store writes tokens encrypted and reads them back decrypted", async () => {
+  const url = await newDatabaseUrl();
+  const store = new Store("t.db", { encryptionKey: KEY, connectionString: url });
   try {
-    const key = randomBytes(32);
-    const store = new Store(file, { encryptionKey: key });
-    const acct = store.createAccount({ access_token: "AT-1", refresh_token: "RT-1", expires_in: 3600 } as any, "me", null);
+    const acct = await store.createAccount({ access_token: "AT-1", refresh_token: "RT-1", expires_in: 3600 } as any, "me", null);
     assert.equal(acct.access_token, "AT-1");
-    assert.equal(store.getAccountByKey(acct.api_key)!.refresh_token, "RT-1");
-    assert.equal(store.listAccounts()[0].access_token, "AT-1");
-    store.close();
-    for (const r of rawTokens(file)) {
-      assert.ok(isEncrypted(r.access_token) && isEncrypted(r.refresh_token));
-      assert.ok(!r.access_token.includes("AT-1") && !r.refresh_token.includes("RT-1"));
-    }
+    assert.equal((await store.getAccountByKey(acct.api_key))!.refresh_token, "RT-1");
+    assert.equal((await store.listAccounts())[0].access_token, "AT-1");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await store.close();
+  }
+  for (const r of await rawTokens(url)) {
+    assert.ok(isEncrypted(r.access_token) && isEncrypted(r.refresh_token));
+    assert.ok(!r.access_token.includes("AT-1") && !r.refresh_token.includes("RT-1"));
   }
 });
 
-test("legacy plaintext rows are migrated to ciphertext on open", () => {
-  const { dir, file } = tmpDb();
+test("legacy plaintext rows are migrated to ciphertext on open", async () => {
+  const url = await newDatabaseUrl();
+  const boot = new Store("t.db", { encryptionKey: KEY, connectionString: url });
+  await boot.close(); // create schema
+  await sql(
+    url,
+    "INSERT INTO accounts (id, access_token, refresh_token, api_key, created_at) VALUES ('legacy', 'PLAIN-AT', 'PLAIN-RT', 'k1', $1)",
+    [new Date().toISOString()]
+  );
+  const store = new Store("t.db", { encryptionKey: KEY, connectionString: url });
   try {
-    const key = randomBytes(32);
-    new Store(file, { encryptionKey: key }).close(); // create schema
-    const db = new Database(file);
-    db.prepare(
-      "INSERT INTO accounts (id, access_token, refresh_token, api_key) VALUES ('legacy', 'PLAIN-AT', 'PLAIN-RT', 'k1')"
-    ).run();
-    db.close();
-    const store = new Store(file, { encryptionKey: key });
-    const acct = store.getAccount("legacy")!;
+    const acct = (await store.getAccount("legacy"))!;
     assert.equal(acct.access_token, "PLAIN-AT");
     assert.equal(acct.refresh_token, "PLAIN-RT");
-    store.close();
-    const [raw] = rawTokens(file);
-    assert.ok(isEncrypted(raw.access_token) && isEncrypted(raw.refresh_token));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await store.close();
   }
+  const [raw] = await rawTokens(url);
+  assert.ok(isEncrypted(raw.access_token) && isEncrypted(raw.refresh_token));
 });
 
 test("rotated tokens from a refresh are persisted encrypted", async () => {
-  const { dir, file } = tmpDb();
+  const url = await newDatabaseUrl();
+  const store = new Store("t.db", { encryptionKey: KEY, connectionString: url });
   try {
-    const key = randomBytes(32);
-    const store = new Store(file, { encryptionKey: key });
-    const acct = store.createAccount({ access_token: "OLD-AT", refresh_token: "OLD-RT", expires_in: 0 } as any, null, null);
+    const acct = await store.createAccount({ access_token: "OLD-AT", refresh_token: "OLD-RT", expires_in: 0 } as any, null, null);
     let sentRefresh = "";
     const fetchImpl = (async (_url: string, init: RequestInit) => {
       sentRefresh = JSON.parse(String(init.body)).refresh_token;
@@ -108,11 +95,10 @@ test("rotated tokens from a refresh are persisted encrypted", async () => {
     const at = await store.getValidAccessToken(acct, fetchImpl);
     assert.equal(sentRefresh, "OLD-RT"); // decrypted value sent upstream, not ciphertext
     assert.equal(at, "NEW-AT");
-    assert.equal(store.getAccount(acct.id)!.refresh_token, "NEW-RT");
-    store.close();
-    const [raw] = rawTokens(file);
-    assert.ok(isEncrypted(raw.refresh_token) && !raw.refresh_token.includes("NEW-RT"));
+    assert.equal((await store.getAccount(acct.id))!.refresh_token, "NEW-RT");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await store.close();
   }
+  const [raw] = await rawTokens(url);
+  assert.ok(isEncrypted(raw.refresh_token) && !raw.refresh_token.includes("NEW-RT"));
 });

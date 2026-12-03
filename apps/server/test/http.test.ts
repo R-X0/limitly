@@ -5,12 +5,10 @@
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
+import { startPostgres, stopPostgres, newDatabaseUrl } from "./testdb.js";
 
 const SECRET = "test-secret";
 let base = "";
@@ -24,18 +22,22 @@ const session = (id: string) => `cu_session=${sign(id)}`;
 const list = (ids: string[]) => `cu_accounts=${sign(ids.join(","), "list:")}`;
 
 before(async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "cu-http-"));
-  process.env.DATABASE_PATH = path.join(dir, "t.db");
+  await startPostgres();
+  process.env.DATABASE_URL = await newDatabaseUrl();
   process.env.SESSION_SECRET = SECRET;
   process.env.TOKEN_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
   mod = await import("../src/server.js");
   const t = { access_token: "AT", refresh_token: "RT", expires_in: 3600 };
-  alice = mod.store.createAccount(t, "alice@x.io", null);
-  bob = mod.store.createAccount(t, "bob@x.io", null);
+  alice = await mod.store.createAccount(t, "alice@x.io", null);
+  bob = await mod.store.createAccount(t, "bob@x.io", null);
   server = mod.app.listen(0);
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
-after(() => server.close());
+after(async () => {
+  server.close();
+  await mod.store.close();
+  await stopPostgres();
+});
 
 test("the CLI key is read-only: it works for statusline and /api/me but not for writes", async () => {
   assert.equal((await fetch(`${base}/api/statusline?key=${alice.api_key}`)).status, 200);

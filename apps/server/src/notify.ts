@@ -73,7 +73,7 @@ export async function deliverAlerts(
 ): Promise<number> {
   let delivered = 0;
   for (const alert of alerts) {
-    const inserted = store.addNotificationOnce(accountId, alert.kind, alert.message, alert.dedupeKey);
+    const inserted = await store.addNotificationOnce(accountId, alert.kind, alert.message, alert.dedupeKey);
     if (!inserted) continue;
     delivered++;
     const url = settings.delivery.webhookUrl;

@@ -10,6 +10,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
+import { startPostgres, stopPostgres, newDatabaseUrl } from "./testdb.js";
 
 let base = "";
 let server: Server;
@@ -31,15 +32,19 @@ const ingest = (key: string, body: unknown) =>
   });
 
 before(async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "cu-local-http-"));
-  process.env.DATABASE_PATH = path.join(dir, "t.db");
+  await startPostgres();
+  process.env.DATABASE_URL = await newDatabaseUrl();
   process.env.SESSION_SECRET = "s";
   process.env.TOKEN_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
   mod = await import("../src/server.js");
   server = mod.app.listen(0);
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
-after(() => server.close());
+after(async () => {
+  server.close();
+  await mod.store.close();
+  await stopPostgres();
+});
 
 test("creating a local account signs the browser in and returns a setup command with its own key", async () => {
   const { body, cookie } = await createLocal();

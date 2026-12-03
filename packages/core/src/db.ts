@@ -1,8 +1,16 @@
 /**
- * SQLite storage (better-sqlite3). Refresh tokens are single-use and rotate,
- * so token swaps go through a transaction: both tokens are replaced atomically.
+ * PostgreSQL storage (pg, connection pool). Refresh tokens are single-use and
+ * rotate, so token swaps replace both tokens in one atomic UPDATE.
+ *
+ * Connection: DATABASE_URL env var (e.g. postgres://user:pass@host:5432/db).
+ * The schema is created/migrated on startup (see init(), awaited lazily by
+ * every method via this.ready).
+ *
+ * Timestamps are stored as ISO-8601 TEXT produced by the app, keeping the
+ * previous SQLite behavior (string comparisons like created_at > sinceIso
+ * stay valid).
  */
-import Database from "better-sqlite3";
+import { Pool, type PoolClient } from "pg";
 import { randomBytes } from "node:crypto";
 import { refreshTokens } from "./oauth";
 import type { OAuthTokens, RawUsage, UsageSnapshot } from "./types";
@@ -88,6 +96,8 @@ export interface AnalyticsSummary {
 export interface StoreOptions {
   /** 32-byte AES key for tokens at rest. Defaults to resolveEncryptionKey(path). */
   encryptionKey?: Buffer;
+  /** PostgreSQL connection string. Defaults to process.env.DATABASE_URL. */
+  connectionString?: string;
 }
 
 /** Thrown when server-side Claude access is requested for a local-agent account. */
@@ -105,15 +115,26 @@ export interface PingSettings {
 }
 
 export class Store {
-  private db: Database.Database;
+  private pool: Pool;
   private key: Buffer;
+  private ready: Promise<void>;
   private refreshing = new Map<string, Promise<string>>();
 
   constructor(path: string, opts: StoreOptions = {}) {
     this.key = opts.encryptionKey ?? resolveEncryptionKey(path);
-    this.db = new Database(path);
-    this.db.pragma("journal_mode = WAL");
-    this.db.exec(`
+    this.pool = new Pool({
+      connectionString: opts.connectionString ?? process.env.DATABASE_URL,
+      max: 10,
+    });
+    this.ready = this.init();
+  }
+
+  /**
+   * Create tables and indexes if they do not exist and migrate legacy
+   * plaintext token rows. Runs once per Store, on startup.
+   */
+  private async init(): Promise<void> {
+    await this.pool.query(`
       CREATE TABLE IF NOT EXISTS accounts (
         id TEXT PRIMARY KEY,
         org_id TEXT,
@@ -124,7 +145,9 @@ export class Store {
         api_key TEXT NOT NULL UNIQUE,
         window_schedule_hour INTEGER,
         window_fired_for TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        created_at TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'oauth',
+        ingest_key TEXT
       );
       CREATE TABLE IF NOT EXISTS usage_snapshots (
         account_id TEXT NOT NULL REFERENCES accounts(id),
@@ -133,16 +156,18 @@ export class Store {
         PRIMARY KEY (account_id, fetched_at)
       );
       CREATE TABLE IF NOT EXISTS notifications (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         account_id TEXT NOT NULL REFERENCES accounts(id),
         kind TEXT NOT NULL,
         message TEXT NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        created_at TEXT NOT NULL,
+        dedupe_key TEXT,
+        read_at TEXT
       );
       CREATE TABLE IF NOT EXISTS account_settings (
         account_id TEXT PRIMARY KEY REFERENCES accounts(id),
         data TEXT NOT NULL,
-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS ping_settings (
         account_id TEXT PRIMARY KEY REFERENCES accounts(id),
@@ -156,17 +181,21 @@ export class Store {
         voted_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS autopilot_runs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         account_id TEXT NOT NULL REFERENCES accounts(id),
         slot_key TEXT NOT NULL,
         status TEXT NOT NULL,
         detail TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT,
         UNIQUE (account_id, slot_key)
       );
       CREATE INDEX IF NOT EXISTS idx_snapshots_account_time ON usage_snapshots (account_id, fetched_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_ingest_key ON accounts (ingest_key) WHERE ingest_key IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications (account_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
       CREATE TABLE IF NOT EXISTS analytics_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         ts TEXT NOT NULL,
         path TEXT NOT NULL,
         referrer TEXT,
@@ -178,54 +207,65 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_analytics_ts ON analytics_events (ts);
     `);
-    this.migrateNotificationColumns();
-    this.migrateAutopilotColumns();
-    this.migrateAccountSource();
-    this.migratePlaintextTokens();
-  }
-
-  /** v3: local-agent accounts (no Claude tokens on the server) and their ingest key. */
-  private migrateAccountSource(): void {
-    const cols = (this.db.prepare("PRAGMA table_info(accounts)").all() as { name: string }[]).map((c) => c.name);
-    if (!cols.includes("source")) this.db.exec("ALTER TABLE accounts ADD COLUMN source TEXT NOT NULL DEFAULT 'oauth'");
-    if (!cols.includes("ingest_key")) this.db.exec("ALTER TABLE accounts ADD COLUMN ingest_key TEXT");
-    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_ingest_key ON accounts (ingest_key) WHERE ingest_key IS NOT NULL");
-  }
-
-  /** v2: autopilot runs track retry attempts and last update (failed slots are retried). */
-  private migrateAutopilotColumns(): void {
-    const cols = (this.db.prepare("PRAGMA table_info(autopilot_runs)").all() as { name: string }[]).map((c) => c.name);
-    if (!cols.includes("attempts")) this.db.exec("ALTER TABLE autopilot_runs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1");
-    if (!cols.includes("updated_at")) this.db.exec("ALTER TABLE autopilot_runs ADD COLUMN updated_at TEXT");
-  }
-
-  /** v2: notifications gain a dedupe key (alert fires once) and a read marker. */
-  private migrateNotificationColumns(): void {
-    const cols = (this.db.prepare("PRAGMA table_info(notifications)").all() as { name: string }[]).map((c) => c.name);
-    if (!cols.includes("dedupe_key")) this.db.exec("ALTER TABLE notifications ADD COLUMN dedupe_key TEXT");
-    if (!cols.includes("read_at")) this.db.exec("ALTER TABLE notifications ADD COLUMN read_at TEXT");
-    this.db.exec(
-      "CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications (account_id, dedupe_key) WHERE dedupe_key IS NOT NULL"
-    );
+    await this.migratePlaintextTokens();
   }
 
   /** Encrypt any legacy plaintext token rows in place (one transaction). */
-  private migratePlaintextTokens(): void {
-    const rows = this.db
-      .prepare("SELECT id, access_token, refresh_token FROM accounts")
-      .all() as { id: string; access_token: string; refresh_token: string }[];
-    const legacy = rows.filter((r) => !isEncrypted(r.access_token) || !isEncrypted(r.refresh_token));
+  private async migratePlaintextTokens(): Promise<void> {
+    const res = await this.pool.query<{ id: string; access_token: string; refresh_token: string }>(
+      "SELECT id, access_token, refresh_token FROM accounts"
+    );
+    const legacy = res.rows.filter((r: { id: string; access_token: string; refresh_token: string }) =>
+      !isEncrypted(r.access_token) || !isEncrypted(r.refresh_token)
+    );
     if (legacy.length === 0) return;
-    const upd = this.db.prepare("UPDATE accounts SET access_token = ?, refresh_token = ? WHERE id = ?");
-    this.db.transaction(() => {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
       for (const r of legacy) {
-        upd.run(this.enc(r.access_token), this.enc(r.refresh_token), r.id);
+        await client.query("UPDATE accounts SET access_token = $1, refresh_token = $2 WHERE id = $3", [
+          this.enc(r.access_token),
+          this.enc(r.refresh_token),
+          r.id,
+        ]);
       }
-    })();
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   private enc(value: string): string {
     return isEncrypted(value) ? value : encryptToken(value, this.key);
+  }
+
+  /** Await startup migration, then run a pooled query. */
+  private async q<T = Record<string, any>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    await this.ready;
+    const res = (await this.pool.query(sql, params as never[])) as unknown as { rows: T[] };
+    return res.rows;
+  }
+
+  /** Run `fn` inside a transaction on one pooled client. */
+  private async tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    await this.ready;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      try {
+        const out = await fn(client);
+        await client.query("COMMIT");
+        return out;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw err;
+      }
+    } finally {
+      client.release();
+    }
   }
 
   private decryptRow(row: Account | undefined): Account | null {
@@ -237,88 +277,86 @@ export class Store {
     };
   }
 
-  close(): void {
-    this.db.close();
+  async close(): Promise<void> {
+    await this.ready.catch(() => undefined);
+    await this.pool.end();
   }
 
-  createAccount(tokens: OAuthTokens, displayName: string | null, orgId: string | null): Account {
+  async createAccount(tokens: OAuthTokens, displayName: string | null, orgId: string | null): Promise<Account> {
     const id = randomBytes(8).toString("hex");
     const apiKey = randomBytes(24).toString("hex");
     const expiresAt =
       typeof tokens.expires_in === "number"
         ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
         : null;
-    this.db
-      .prepare(
-        `INSERT INTO accounts (id, org_id, display_name, access_token, refresh_token, access_token_expires_at, api_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(id, orgId, displayName, this.enc(tokens.access_token), this.enc(tokens.refresh_token), expiresAt, apiKey);
-    return this.getAccount(id)!;
+    await this.q(
+      `INSERT INTO accounts (id, org_id, display_name, access_token, refresh_token, access_token_expires_at, api_key, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [id, orgId, displayName, this.enc(tokens.access_token), this.enc(tokens.refresh_token), expiresAt, apiKey, new Date().toISOString()]
+    );
+    return (await this.getAccount(id))!;
   }
 
   /**
    * An account whose usage is pushed by the user's own machine. It holds no
    * Claude credentials (the token columns store an encrypted empty string).
    */
-  createLocalAccount(displayName: string | null): Account {
+  async createLocalAccount(displayName: string | null): Promise<Account> {
     const id = randomBytes(8).toString("hex");
-    this.db
-      .prepare(
-        `INSERT INTO accounts (id, org_id, display_name, access_token, refresh_token, access_token_expires_at, api_key, source, ingest_key)
-         VALUES (?, NULL, ?, ?, ?, NULL, ?, 'local', ?)`
-      )
-      .run(id, displayName, this.enc(""), this.enc(""), randomBytes(24).toString("hex"), `lik_${randomBytes(24).toString("hex")}`);
-    return this.getAccount(id)!;
+    await this.q(
+      `INSERT INTO accounts (id, org_id, display_name, access_token, refresh_token, access_token_expires_at, api_key, created_at, source, ingest_key)
+       VALUES ($1, NULL, $2, $3, $4, NULL, $5, $6, 'local', $7)`,
+      [id, displayName, this.enc(""), this.enc(""), randomBytes(24).toString("hex"), new Date().toISOString(), `lik_${randomBytes(24).toString("hex")}`]
+    );
+    return (await this.getAccount(id))!;
   }
 
-  getAccountByIngestKey(ingestKey: string): Account | null {
+  async getAccountByIngestKey(ingestKey: string): Promise<Account | null> {
     if (!ingestKey) return null;
     return this.decryptRow(
-      this.db.prepare("SELECT * FROM accounts WHERE ingest_key = ? AND source = 'local'").get(ingestKey) as Account | undefined
+      (await this.q<Account>("SELECT * FROM accounts WHERE ingest_key = $1 AND source = 'local'", [ingestKey]))[0]
     );
   }
 
-  rotateIngestKey(accountId: string): string {
+  async rotateIngestKey(accountId: string): Promise<string> {
     const key = `lik_${randomBytes(24).toString("hex")}`;
-    this.db.prepare("UPDATE accounts SET ingest_key = ? WHERE id = ? AND source = 'local'").run(key, accountId);
+    await this.q("UPDATE accounts SET ingest_key = $1 WHERE id = $2 AND source = 'local'", [key, accountId]);
     return key;
   }
 
-  getAccount(id: string): Account | null {
-    return this.decryptRow(this.db.prepare("SELECT * FROM accounts WHERE id = ?").get(id) as Account | undefined);
+  async getAccount(id: string): Promise<Account | null> {
+    return this.decryptRow((await this.q<Account>("SELECT * FROM accounts WHERE id = $1", [id]))[0]);
   }
 
-  getAccountByKey(apiKey: string): Account | null {
-    return this.decryptRow(this.db.prepare("SELECT * FROM accounts WHERE api_key = ?").get(apiKey) as Account | undefined);
+  async getAccountByKey(apiKey: string): Promise<Account | null> {
+    return this.decryptRow((await this.q<Account>("SELECT * FROM accounts WHERE api_key = $1", [apiKey]))[0]);
   }
 
   /** Ids only: lets background jobs load (and decrypt) one account at a time, isolating failures. */
-  listAccountIds(source?: AccountSource): string[] {
+  async listAccountIds(source?: AccountSource): Promise<string[]> {
     const rows = source
-      ? this.db.prepare("SELECT id FROM accounts WHERE source = ? ORDER BY created_at").all(source)
-      : this.db.prepare("SELECT id FROM accounts ORDER BY created_at").all();
-    return (rows as { id: string }[]).map((r) => r.id);
+      ? await this.q<{ id: string }>("SELECT id FROM accounts WHERE source = $1 ORDER BY created_at", [source])
+      : await this.q<{ id: string }>("SELECT id FROM accounts ORDER BY created_at");
+    return rows.map((r) => r.id);
   }
 
-  listAccounts(): Account[] {
-    return (this.db.prepare("SELECT * FROM accounts ORDER BY created_at").all() as Account[]).map((r) => this.decryptRow(r)!);
+  async listAccounts(): Promise<Account[]> {
+    const rows = await this.q<Account>("SELECT * FROM accounts ORDER BY created_at");
+    return rows.map((r) => this.decryptRow(r)!);
   }
 
-  /** Atomically swap in a rotated token pair (never lose the new refresh_token). */
-  private swapTokens(id: string, tokens: OAuthTokens): void {
-    const txn = this.db.transaction((accountId: string, t: OAuthTokens) => {
-      const expiresAt =
-        typeof t.expires_in === "number"
-          ? new Date(Date.now() + t.expires_in * 1000).toISOString()
-          : null;
-      this.db
-        .prepare(
-          `UPDATE accounts SET access_token = ?, refresh_token = ?, access_token_expires_at = ? WHERE id = ?`
-        )
-        .run(this.enc(t.access_token), this.enc(t.refresh_token), expiresAt, accountId);
-    });
-    txn(id, tokens);
+  /** Swap in a rotated token pair (one UPDATE: never lose the new refresh_token). */
+  private async swapTokens(id: string, tokens: OAuthTokens): Promise<void> {
+    const expiresAt =
+      typeof tokens.expires_in === "number"
+        ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
+        : null;
+    await this.q("UPDATE accounts SET access_token = $1, refresh_token = $2, access_token_expires_at = $3 WHERE id = $4", [
+      this.enc(tokens.access_token),
+      this.enc(tokens.refresh_token),
+      expiresAt,
+      id,
+    ]);
   }
 
   /**
@@ -327,7 +365,7 @@ export class Store {
    */
   async getValidAccessToken(account: Account, fetchImpl?: typeof fetch): Promise<string> {
     // Re-read: a concurrent refresh may already have rotated this account's tokens.
-    account = this.getAccount(account.id) ?? account;
+    account = (await this.getAccount(account.id)) ?? account;
     if (account.source === "local") throw new LocalAccountError();
     const expired =
       account.access_token_expires_at !== null &&
@@ -348,9 +386,9 @@ export class Store {
     const inflight = this.refreshing.get(account.id);
     if (inflight) return inflight;
     const p = (async () => {
-      const latest = this.getAccount(account.id) ?? account;
+      const latest = (await this.getAccount(account.id)) ?? account;
       const tokens = await refreshTokens({ refresh_token: latest.refresh_token, fetchImpl });
-      this.swapTokens(account.id, tokens);
+      await this.swapTokens(account.id, tokens);
       return tokens.access_token;
     })();
     this.refreshing.set(account.id, p);
@@ -361,68 +399,74 @@ export class Store {
     }
   }
 
-  saveSnapshot(accountId: string, snapshot: UsageSnapshot): void {
-    this.db
-      .prepare("INSERT OR REPLACE INTO usage_snapshots (account_id, fetched_at, data) VALUES (?, ?, ?)")
-      .run(accountId, snapshot.fetchedAt, JSON.stringify(snapshot));
+  async saveSnapshot(accountId: string, snapshot: UsageSnapshot): Promise<void> {
+    await this.q(
+      `INSERT INTO usage_snapshots (account_id, fetched_at, data) VALUES ($1, $2, $3)
+       ON CONFLICT (account_id, fetched_at) DO UPDATE SET data = excluded.data`,
+      [accountId, snapshot.fetchedAt, JSON.stringify(snapshot)]
+    );
   }
 
-  latestSnapshot(accountId: string): UsageSnapshot | null {
-    const row = this.db
-      .prepare("SELECT data FROM usage_snapshots WHERE account_id = ? ORDER BY fetched_at DESC LIMIT 1")
-      .get(accountId) as { data: string } | undefined;
-    return row ? (JSON.parse(row.data) as UsageSnapshot) : null;
+  async latestSnapshot(accountId: string): Promise<UsageSnapshot | null> {
+    const rows = await this.q<{ data: string }>(
+      "SELECT data FROM usage_snapshots WHERE account_id = $1 ORDER BY fetched_at DESC LIMIT 1",
+      [accountId]
+    );
+    return rows[0] ? (JSON.parse(rows[0].data) as UsageSnapshot) : null;
   }
 
-  saveRaw(accountId: string, raw: RawUsage, now: Date = new Date()): UsageSnapshot {
+  async saveRaw(accountId: string, raw: RawUsage, now: Date = new Date()): Promise<UsageSnapshot> {
     const snapshot = parseUsage(raw, now);
-    this.saveSnapshot(accountId, snapshot);
+    await this.saveSnapshot(accountId, snapshot);
     return snapshot;
   }
 
-  addNotification(accountId: string, kind: string, message: string): void {
-    this.db
-      .prepare("INSERT INTO notifications (account_id, kind, message) VALUES (?, ?, ?)")
-      .run(accountId, kind, message);
+  async addNotification(accountId: string, kind: string, message: string): Promise<void> {
+    await this.q("INSERT INTO notifications (account_id, kind, message, created_at) VALUES ($1, $2, $3, $4)", [
+      accountId,
+      kind,
+      message,
+      new Date().toISOString(),
+    ]);
   }
 
-  notificationsSince(accountId: string, sinceIso: string): NotificationRow[] {
-    return this.db
-      .prepare(
-        "SELECT * FROM notifications WHERE account_id = ? AND created_at > ? ORDER BY created_at DESC LIMIT 50"
-      )
-      .all(accountId, sinceIso) as NotificationRow[];
+  async notificationsSince(accountId: string, sinceIso: string): Promise<NotificationRow[]> {
+    return this.q<NotificationRow>(
+      "SELECT * FROM notifications WHERE account_id = $1 AND created_at > $2 ORDER BY created_at DESC LIMIT 50",
+      [accountId, sinceIso]
+    );
   }
 
-  setWindowSchedule(accountId: string, hour: number | null): void {
-    this.db
-      .prepare("UPDATE accounts SET window_schedule_hour = ?, window_fired_for = NULL WHERE id = ?")
-      .run(hour, accountId);
+  async setWindowSchedule(accountId: string, hour: number | null): Promise<void> {
+    await this.q("UPDATE accounts SET window_schedule_hour = $1, window_fired_for = NULL WHERE id = $2", [
+      hour,
+      accountId,
+    ]);
     // Keep the v2 settings document in step with the legacy column.
-    const settings = this.getSettings(accountId);
+    const settings = await this.getSettings(accountId);
     settings.autopilot = hour === null
       ? { ...settings.autopilot, mode: "off" }
       : { ...settings.autopilot, mode: "fixed", fixedHour: hour };
-    this.saveSettings(accountId, settings);
+    await this.saveSettings(accountId, settings);
   }
 
   // ---- settings ----
 
-  getSettings(accountId: string): Settings {
-    const row = this.db.prepare("SELECT data FROM account_settings WHERE account_id = ?").get(accountId) as
-      | { data: string }
-      | undefined;
-    if (row) {
+  async getSettings(accountId: string): Promise<Settings> {
+    const rows = await this.q<{ data: string }>("SELECT data FROM account_settings WHERE account_id = $1", [accountId]);
+    if (rows[0]) {
       try {
-        return withDefaults(JSON.parse(row.data));
+        return withDefaults(JSON.parse(rows[0].data));
       } catch {
         return structuredClone(DEFAULT_SETTINGS);
       }
     }
     // Accounts from before settings existed: carry over the legacy fixed schedule.
-    const legacy = this.db.prepare("SELECT window_schedule_hour FROM accounts WHERE id = ?").get(accountId) as
-      | { window_schedule_hour: number | null }
-      | undefined;
+    const legacy = (
+      await this.q<{ window_schedule_hour: number | null }>("SELECT window_schedule_hour FROM accounts WHERE id = $1", [
+        accountId,
+      ])
+    )[0];
     const s = structuredClone(DEFAULT_SETTINGS);
     if (legacy?.window_schedule_hour !== null && legacy?.window_schedule_hour !== undefined) {
       s.autopilot.mode = "fixed";
@@ -431,20 +475,22 @@ export class Store {
     return s;
   }
 
-  saveSettings(accountId: string, settings: Settings): void {
-    this.db
-      .prepare(
-        `INSERT INTO account_settings (account_id, data, updated_at) VALUES (?, ?, datetime('now'))
-         ON CONFLICT(account_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`
-      )
-      .run(accountId, JSON.stringify(settings));
+  async saveSettings(accountId: string, settings: Settings): Promise<void> {
+    await this.q(
+      `INSERT INTO account_settings (account_id, data, updated_at) VALUES ($1, $2, $3)
+       ON CONFLICT(account_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+      [accountId, JSON.stringify(settings), new Date().toISOString()]
+    );
     const legacyHour = settings.autopilot.mode === "fixed" ? settings.autopilot.fixedHour : null;
-    this.db.prepare("UPDATE accounts SET window_schedule_hour = ? WHERE id = ?").run(legacyHour, accountId);
+    await this.q("UPDATE accounts SET window_schedule_hour = $1 WHERE id = $2", [legacyHour, accountId]);
   }
 
-  getPingSettings(accountId: string): PingSettings {
-    const row = this.db.prepare("SELECT * FROM ping_settings WHERE account_id = ?").get(accountId) as
-      Record<keyof PingSettings, number> | undefined;
+  async getPingSettings(accountId: string): Promise<PingSettings> {
+    const rows = await this.q<Record<keyof PingSettings, number>>(
+      "SELECT * FROM ping_settings WHERE account_id = $1",
+      [accountId]
+    );
+    const row = rows[0];
     return {
       fiveHourReset: Boolean(row?.fiveHourReset),
       usage80: Boolean(row?.usage80),
@@ -452,96 +498,121 @@ export class Store {
     };
   }
 
-  savePingSettings(accountId: string, settings: PingSettings): void {
-    this.db.prepare("INSERT OR REPLACE INTO ping_settings VALUES (?, ?, ?, ?)")
-      .run(accountId, Number(settings.fiveHourReset), Number(settings.usage80), Number(settings.weeklyReset));
+  async savePingSettings(accountId: string, settings: PingSettings): Promise<void> {
+    await this.q(
+      `INSERT INTO ping_settings (account_id, fiveHourReset, usage80, weeklyReset) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (account_id) DO UPDATE SET fiveHourReset = excluded.fiveHourReset,
+         usage80 = excluded.usage80, weeklyReset = excluded.weeklyReset`,
+      [accountId, Number(settings.fiveHourReset), Number(settings.usage80), Number(settings.weeklyReset)]
+    );
   }
 
-  voteWeather(accountId: string, tighter: boolean, now: Date): void {
-    this.db.prepare("INSERT OR REPLACE INTO weather_votes VALUES (?, ?, ?)")
-      .run(accountId, Number(tighter), now.toISOString());
+  async voteWeather(accountId: string, tighter: boolean, now: Date): Promise<void> {
+    await this.q(
+      `INSERT INTO weather_votes (account_id, tighter, voted_at) VALUES ($1, $2, $3)
+       ON CONFLICT (account_id) DO UPDATE SET tighter = excluded.tighter, voted_at = excluded.voted_at`,
+      [accountId, Number(tighter), now.toISOString()]
+    );
   }
 
-  getWeather(accountId: string, now: Date) {
+  async getWeather(accountId: string, now: Date) {
     const cutoff = new Date(now.getTime() - 7 * 86_400_000).toISOString();
-    const row = this.db.prepare(`
-      SELECT COUNT(*) AS total, COALESCE(SUM(tighter), 0) AS tighter,
-        MAX(CASE WHEN account_id = ? THEN tighter END) AS vote
-      FROM weather_votes WHERE voted_at >= ?
-    `).get(accountId, cutoff) as { total: number; tighter: number; vote: number | null };
-    return { total: row.total, tighter: row.tighter, vote: row.vote === null ? null : Boolean(row.vote) };
+    const rows = await this.q<{ total: string; tighter: string; vote: number | null }>(
+      `SELECT COUNT(*) AS total, COALESCE(SUM(tighter), 0) AS tighter,
+        MAX(CASE WHEN account_id = $1 THEN tighter END) AS vote
+       FROM weather_votes WHERE voted_at >= $2`,
+      [accountId, cutoff]
+    );
+    const row = rows[0];
+    return { total: Number(row?.total ?? 0), tighter: Number(row?.tighter ?? 0), vote: row?.vote == null ? null : Boolean(row.vote) };
   }
 
   // ---- history ----
 
-  snapshotsSince(accountId: string, sinceIso: string): Array<{ fetchedAt: string; snapshot: UsageSnapshot }> {
-    const rows = this.db
-      .prepare("SELECT fetched_at, data FROM usage_snapshots WHERE account_id = ? AND fetched_at >= ? ORDER BY fetched_at")
-      .all(accountId, sinceIso) as { fetched_at: string; data: string }[];
+  async snapshotsSince(accountId: string, sinceIso: string): Promise<Array<{ fetchedAt: string; snapshot: UsageSnapshot }>> {
+    const rows = await this.q<{ fetched_at: string; data: string }>(
+      "SELECT fetched_at, data FROM usage_snapshots WHERE account_id = $1 AND fetched_at >= $2 ORDER BY fetched_at",
+      [accountId, sinceIso]
+    );
     return rows.map((r) => ({ fetchedAt: r.fetched_at, snapshot: JSON.parse(r.data) as UsageSnapshot }));
   }
 
   /** Delete snapshots older than `beforeIso`; returns the number removed. */
-  pruneSnapshots(accountId: string, beforeIso: string): number {
-    return this.db.prepare("DELETE FROM usage_snapshots WHERE account_id = ? AND fetched_at < ?").run(accountId, beforeIso)
-      .changes;
+  async pruneSnapshots(accountId: string, beforeIso: string): Promise<number> {
+    await this.ready;
+    const res = await this.pool.query("DELETE FROM usage_snapshots WHERE account_id = $1 AND fetched_at < $2", [
+      accountId,
+      beforeIso,
+    ]);
+    return res.rowCount ?? 0;
   }
 
   /** Retention for everything time-stamped: snapshots, alerts and the autopilot log. */
-  pruneOlderThan(accountId: string, beforeIso: string): number {
-    const sqlTime = beforeIso.replace("T", " ").slice(0, 19);
-    return (
-      this.pruneSnapshots(accountId, beforeIso) +
-      this.db.prepare("DELETE FROM notifications WHERE account_id = ? AND created_at < ?").run(accountId, sqlTime).changes +
-      this.db.prepare("DELETE FROM autopilot_runs WHERE account_id = ? AND created_at < ?").run(accountId, sqlTime).changes
-    );
+  async pruneOlderThan(accountId: string, beforeIso: string): Promise<number> {
+    await this.ready;
+    const a = await this.pruneSnapshots(accountId, beforeIso);
+    const n = await this.pool.query("DELETE FROM notifications WHERE account_id = $1 AND created_at < $2", [
+      accountId,
+      beforeIso,
+    ]);
+    const r = await this.pool.query("DELETE FROM autopilot_runs WHERE account_id = $1 AND created_at < $2", [
+      accountId,
+      beforeIso,
+    ]);
+    return a + (n.rowCount ?? 0) + (r.rowCount ?? 0);
   }
 
   // ---- notifications (v2) ----
 
   /** Insert an alert unless one with the same dedupe key exists. Returns true when inserted. */
-  addNotificationOnce(accountId: string, kind: string, message: string, dedupeKey: string): boolean {
-    const res = this.db
-      .prepare("INSERT OR IGNORE INTO notifications (account_id, kind, message, dedupe_key) VALUES (?, ?, ?, ?)")
-      .run(accountId, kind, message, dedupeKey);
-    return res.changes > 0;
+  async addNotificationOnce(accountId: string, kind: string, message: string, dedupeKey: string): Promise<boolean> {
+    await this.ready;
+    const res = await this.pool.query(
+      "INSERT INTO notifications (account_id, kind, message, created_at, dedupe_key) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+      [accountId, kind, message, new Date().toISOString(), dedupeKey]
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
-  listNotifications(accountId: string, limit = 50): NotificationRow[] {
-    return this.db
-      .prepare("SELECT * FROM notifications WHERE account_id = ? ORDER BY created_at DESC, id DESC LIMIT ?")
-      .all(accountId, limit) as NotificationRow[];
+  async listNotifications(accountId: string, limit = 50): Promise<NotificationRow[]> {
+    return this.q<NotificationRow>(
+      "SELECT * FROM notifications WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
+      [accountId, limit]
+    );
   }
 
-  unreadCount(accountId: string): number {
-    return (
-      this.db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE account_id = ? AND read_at IS NULL").get(accountId) as {
-        n: number;
-      }
-    ).n;
+  async unreadCount(accountId: string): Promise<number> {
+    const rows = await this.q<{ n: string }>(
+      "SELECT COUNT(*) AS n FROM notifications WHERE account_id = $1 AND read_at IS NULL",
+      [accountId]
+    );
+    return Number(rows[0]?.n ?? 0);
   }
 
-  markNotificationsRead(accountId: string): void {
-    this.db
-      .prepare("UPDATE notifications SET read_at = datetime('now') WHERE account_id = ? AND read_at IS NULL")
-      .run(accountId);
+  async markNotificationsRead(accountId: string): Promise<void> {
+    await this.q("UPDATE notifications SET read_at = $1 WHERE account_id = $2 AND read_at IS NULL", [
+      new Date().toISOString(),
+      accountId,
+    ]);
   }
 
   // ---- autopilot run log ----
 
   /** Record a slot outcome once per slot key. Returns false if the slot was already handled. */
-  recordAutopilotRun(accountId: string, slotKey: string, status: AutopilotRunRow["status"], detail: string | null): boolean {
-    return (
-      this.db
-        .prepare("INSERT OR IGNORE INTO autopilot_runs (account_id, slot_key, status, detail) VALUES (?, ?, ?, ?)")
-        .run(accountId, slotKey, status, detail).changes > 0
+  async recordAutopilotRun(accountId: string, slotKey: string, status: AutopilotRunRow["status"], detail: string | null): Promise<boolean> {
+    await this.ready;
+    const res = await this.pool.query(
+      "INSERT INTO autopilot_runs (account_id, slot_key, status, detail, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+      [accountId, slotKey, status, detail, new Date().toISOString()]
     );
+    return (res.rowCount ?? 0) > 0;
   }
 
-  updateAutopilotRun(accountId: string, slotKey: string, status: AutopilotRunRow["status"], detail: string | null): void {
-    this.db
-      .prepare("UPDATE autopilot_runs SET status = ?, detail = ?, updated_at = datetime('now') WHERE account_id = ? AND slot_key = ?")
-      .run(status, detail, accountId, slotKey);
+  async updateAutopilotRun(accountId: string, slotKey: string, status: AutopilotRunRow["status"], detail: string | null): Promise<void> {
+    await this.q(
+      "UPDATE autopilot_runs SET status = $1, detail = $2, updated_at = $3 WHERE account_id = $4 AND slot_key = $5",
+      [status, detail, new Date().toISOString(), accountId, slotKey]
+    );
   }
 
   /**
@@ -549,86 +620,84 @@ export class Store {
    * failed one (up to MAX attempts, at least 2 minutes apart) and for a claim
    * left stale by a crash (older than 5 minutes). Atomic, so one tick wins.
    */
-  claimAutopilotSlot(accountId: string, slotKey: string): boolean {
-    return this.db.transaction(() => {
-      const row = this.db
-        .prepare(
-          `SELECT status, attempts,
-             COALESCE(updated_at, created_at) < datetime('now', '-2 minutes') AS retryable_age,
-             COALESCE(updated_at, created_at) < datetime('now', '-5 minutes') AS stale
-           FROM autopilot_runs WHERE account_id = ? AND slot_key = ?`
-        )
-        .get(accountId, slotKey) as { status: string; attempts: number; retryable_age: number; stale: number } | undefined;
+  async claimAutopilotSlot(accountId: string, slotKey: string): Promise<boolean> {
+    return this.tx(async (client) => {
+      const res = await client.query<{ status: string; attempts: number; touched: string | null }>(
+        `SELECT status, attempts, COALESCE(updated_at, created_at) AS touched
+           FROM autopilot_runs WHERE account_id = $1 AND slot_key = $2 FOR UPDATE`,
+        [accountId, slotKey]
+      );
+      const row = res.rows[0];
+      const now = new Date();
       if (!row) {
-        this.db
-          .prepare(
-            "INSERT INTO autopilot_runs (account_id, slot_key, status, detail, attempts, updated_at) VALUES (?, ?, 'claimed', NULL, 1, datetime('now'))"
-          )
-          .run(accountId, slotKey);
+        await client.query(
+          "INSERT INTO autopilot_runs (account_id, slot_key, status, detail, created_at, attempts, updated_at) VALUES ($1, $2, 'claimed', NULL, $3, 1, $3)",
+          [accountId, slotKey, now.toISOString()]
+        );
         return true;
       }
+      const ageMs = row.touched ? now.getTime() - Date.parse(row.touched) : Infinity;
       const retry =
-        (row.status === "failed" && row.attempts < Store.MAX_SLOT_ATTEMPTS && row.retryable_age === 1) ||
-        (row.status === "claimed" && row.stale === 1);
+        (row.status === "failed" && row.attempts < Store.MAX_SLOT_ATTEMPTS && ageMs >= 120_000) ||
+        (row.status === "claimed" && ageMs >= 300_000);
       if (!retry) return false;
-      this.db
-        .prepare(
-          "UPDATE autopilot_runs SET status = 'claimed', attempts = attempts + 1, updated_at = datetime('now') WHERE account_id = ? AND slot_key = ?"
-        )
-        .run(accountId, slotKey);
+      await client.query(
+        "UPDATE autopilot_runs SET status = 'claimed', attempts = attempts + 1, updated_at = $1 WHERE account_id = $2 AND slot_key = $3",
+        [now.toISOString(), accountId, slotKey]
+      );
       return true;
-    })();
+    });
   }
 
   static MAX_SLOT_ATTEMPTS = 3;
 
   /** Slot keys that are settled (done, skipped, in progress, or out of retries) since `sinceIso`. */
-  autopilotSlotKeys(accountId: string, sinceIso: string): Set<string> {
-    const rows = this.db
-      .prepare(
-        `SELECT slot_key FROM autopilot_runs WHERE account_id = ? AND created_at >= ?
-           AND NOT (status = 'failed' AND attempts < ? AND COALESCE(updated_at, created_at) < datetime('now', '-2 minutes'))
-           AND NOT (status = 'claimed' AND COALESCE(updated_at, created_at) < datetime('now', '-5 minutes'))`
-      )
-      .all(accountId, sinceIso.replace("T", " ").slice(0, 19), Store.MAX_SLOT_ATTEMPTS) as { slot_key: string }[];
+  async autopilotSlotKeys(accountId: string, sinceIso: string): Promise<Set<string>> {
+    const retryCutoff = new Date(Date.now() - 120_000).toISOString();
+    const staleCutoff = new Date(Date.now() - 300_000).toISOString();
+    const rows = await this.q<{ slot_key: string }>(
+      `SELECT slot_key FROM autopilot_runs WHERE account_id = $1 AND created_at >= $2
+         AND NOT (status = 'failed' AND attempts < $3 AND COALESCE(updated_at, created_at) < $4)
+         AND NOT (status = 'claimed' AND COALESCE(updated_at, created_at) < $5)`,
+      [accountId, sinceIso, Store.MAX_SLOT_ATTEMPTS, retryCutoff, staleCutoff]
+    );
     return new Set(rows.map((r) => r.slot_key));
   }
 
-  listAutopilotRuns(accountId: string, limit = 20): AutopilotRunRow[] {
-    return this.db
-      .prepare("SELECT * FROM autopilot_runs WHERE account_id = ? ORDER BY created_at DESC, id DESC LIMIT ?")
-      .all(accountId, limit) as AutopilotRunRow[];
+  async listAutopilotRuns(accountId: string, limit = 20): Promise<AutopilotRunRow[]> {
+    return this.q<AutopilotRunRow>(
+      "SELECT * FROM autopilot_runs WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
+      [accountId, limit]
+    );
   }
 
   // ---- account lifecycle ----
 
-  rotateApiKey(accountId: string): string {
+  async rotateApiKey(accountId: string): Promise<string> {
     const apiKey = randomBytes(24).toString("hex");
-    this.db.prepare("UPDATE accounts SET api_key = ? WHERE id = ?").run(apiKey, accountId);
+    await this.q("UPDATE accounts SET api_key = $1 WHERE id = $2", [apiKey, accountId]);
     return apiKey;
   }
 
   /** Permanently delete an account and everything stored for it. */
-  deleteAccount(accountId: string): void {
-    this.db.transaction(() => {
+  async deleteAccount(accountId: string): Promise<void> {
+    await this.tx(async (client) => {
       for (const table of ["usage_snapshots", "notifications", "account_settings", "autopilot_runs", "ping_settings", "weather_votes"]) {
-        this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
+        await client.query(`DELETE FROM ${table} WHERE account_id = $1`, [accountId]);
       }
       // Page views stay (they are site traffic), but no longer point at the deleted account.
-      this.db.prepare("UPDATE analytics_events SET account_id = NULL WHERE account_id = ?").run(accountId);
-      this.db.prepare("DELETE FROM accounts WHERE id = ?").run(accountId);
-    })();
+      await client.query("UPDATE analytics_events SET account_id = NULL WHERE account_id = $1", [accountId]);
+      await client.query("DELETE FROM accounts WHERE id = $1", [accountId]);
+    });
   }
 
   // ---- site analytics (page views) ----
 
-  recordAnalyticsEvent(e: AnalyticsEventInput): void {
-    this.db
-      .prepare(
-        `INSERT INTO analytics_events (ts, path, referrer, user_agent, session_id, account_id, authenticated, utm_source)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+  async recordAnalyticsEvent(e: AnalyticsEventInput): Promise<void> {
+    await this.q(
+      `INSERT INTO analytics_events (ts, path, referrer, user_agent, session_id, account_id, authenticated, utm_source)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
         (e.ts ?? new Date()).toISOString(),
         e.path.slice(0, 300),
         e.referrer ? e.referrer.slice(0, 500) : null,
@@ -636,36 +705,41 @@ export class Store {
         e.sessionId,
         e.accountId,
         e.accountId ? 1 : 0,
-        e.utmSource ? e.utmSource.slice(0, 100) : null
-      );
+        e.utmSource ? e.utmSource.slice(0, 100) : null,
+      ]
+    );
   }
 
   /** Delete page views older than `beforeIso`. Returns rows removed. */
-  pruneAnalytics(beforeIso: string): number {
-    return this.db.prepare("DELETE FROM analytics_events WHERE ts < ?").run(beforeIso).changes;
+  async pruneAnalytics(beforeIso: string): Promise<number> {
+    await this.ready;
+    const res = await this.pool.query("DELETE FROM analytics_events WHERE ts < $1", [beforeIso]);
+    return res.rowCount ?? 0;
   }
 
   /**
    * Aggregate page views since `sinceIso`. Referrers are grouped by host;
    * `ownHost` (this site) counts as internal navigation and is left out.
    */
-  analyticsSummary(sinceIso: string, ownHost: string | null = null, top = 10): AnalyticsSummary {
-    const totals = this.db
-      .prepare(
-        `SELECT COUNT(*) AS visits, COUNT(DISTINCT session_id) AS sessions,
-                COUNT(DISTINCT account_id) AS users, COALESCE(SUM(authenticated), 0) AS authed
-         FROM analytics_events WHERE ts >= ?`
+  async analyticsSummary(sinceIso: string, ownHost: string | null = null, top = 10): Promise<AnalyticsSummary> {
+    const totalsRows = await this.q<{ visits: string; sessions: string; users: string; authed: string }>(
+      `SELECT COUNT(*) AS visits, COUNT(DISTINCT session_id) AS sessions,
+              COUNT(DISTINCT account_id) AS users, COALESCE(SUM(authenticated), 0) AS authed
+       FROM analytics_events WHERE ts >= $1`,
+      [sinceIso]
+    );
+    const totals = totalsRows[0];
+    const topPaths = (
+      await this.q<{ key: string; count: string }>(
+        `SELECT path AS key, COUNT(*) AS count FROM analytics_events WHERE ts >= $1
+         GROUP BY path ORDER BY count DESC, path LIMIT $2`,
+        [sinceIso, top]
       )
-      .get(sinceIso) as { visits: number; sessions: number; users: number; authed: number };
-    const topPaths = this.db
-      .prepare(
-        `SELECT path AS key, COUNT(*) AS count FROM analytics_events WHERE ts >= ?
-         GROUP BY path ORDER BY count DESC, path LIMIT ?`
-      )
-      .all(sinceIso, top) as Array<{ key: string; count: number }>;
-    const refRows = this.db
-      .prepare(`SELECT referrer, utm_source FROM analytics_events WHERE ts >= ?`)
-      .all(sinceIso) as Array<{ referrer: string | null; utm_source: string | null }>;
+    ).map((r) => ({ key: r.key, count: Number(r.count) }));
+    const refRows = await this.q<{ referrer: string | null; utm_source: string | null }>(
+      `SELECT referrer, utm_source FROM analytics_events WHERE ts >= $1`,
+      [sinceIso]
+    );
     const refCounts = new Map<string, number>();
     for (const r of refRows) {
       let host: string | null = null;
@@ -684,41 +758,46 @@ export class Store {
       .map(([key, count]) => ({ key, count }))
       .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
       .slice(0, top);
-    const daily = this.db
-      .prepare(
+    const daily = (
+      await this.q<{ date: string; visits: string; sessions: string }>(
         `SELECT substr(ts, 1, 10) AS date, COUNT(*) AS visits, COUNT(DISTINCT session_id) AS sessions
-         FROM analytics_events WHERE ts >= ? GROUP BY date ORDER BY date`
+         FROM analytics_events WHERE ts >= $1 GROUP BY date ORDER BY date`,
+        [sinceIso]
       )
-      .all(sinceIso) as Array<{ date: string; visits: number; sessions: number }>;
+    ).map((r) => ({ date: r.date, visits: Number(r.visits), sessions: Number(r.sessions) }));
     return {
       since: sinceIso,
-      totalVisits: totals.visits,
-      uniqueSessions: totals.sessions,
-      authenticatedUsers: totals.users,
-      authenticatedVisits: totals.authed,
+      totalVisits: Number(totals?.visits ?? 0),
+      uniqueSessions: Number(totals?.sessions ?? 0),
+      authenticatedUsers: Number(totals?.users ?? 0),
+      authenticatedVisits: Number(totals?.authed ?? 0),
       topReferrers,
       topPaths,
       daily,
     };
   }
 
-  getAccounts(ids: string[]): Account[] {
-    return ids.map((id) => this.getAccount(id)).filter((a): a is Account => a !== null);
+  async getAccounts(ids: string[]): Promise<Account[]> {
+    const out: Account[] = [];
+    for (const id of ids) {
+      const a = await this.getAccount(id);
+      if (a) out.push(a);
+    }
+    return out;
   }
 
   /** Account whose window ping should fire at `now` (checked once per minute). */
-  dueWindowPing(now: Date): Account | null {
+  async dueWindowPing(now: Date): Promise<Account | null> {
     const hour = now.getHours();
     const today = now.toISOString().slice(0, 10);
-    const acct = this.db
-      .prepare(
-        "SELECT * FROM accounts WHERE source = 'oauth' AND window_schedule_hour = ? AND (window_fired_for IS NULL OR window_fired_for != ?)"
-      )
-      .get(hour, today) as Account | undefined;
-    return this.decryptRow(acct);
+    const rows = await this.q<Account>(
+      "SELECT * FROM accounts WHERE source = 'oauth' AND window_schedule_hour = $1 AND (window_fired_for IS NULL OR window_fired_for != $2)",
+      [hour, today]
+    );
+    return this.decryptRow(rows[0]);
   }
 
-  markWindowFired(accountId: string, date: string): void {
-    this.db.prepare("UPDATE accounts SET window_fired_for = ? WHERE id = ?").run(date, accountId);
+  async markWindowFired(accountId: string, date: string): Promise<void> {
+    await this.q("UPDATE accounts SET window_fired_for = $1 WHERE id = $2", [date, accountId]);
   }
 }

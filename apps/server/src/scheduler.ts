@@ -86,7 +86,7 @@ export function startSchedulers(
     if (polling) return;
     polling = true;
     try {
-      for (const id of store.listAccountIds("oauth")) {
+      for (const id of await store.listAccountIds("oauth")) {
         try {
           await pollAccountOnce(id);
         } catch (err) {
@@ -110,7 +110,7 @@ export function startSchedulers(
     autopiloting = true;
     const now = new Date();
     try {
-      for (const id of store.listAccountIds("oauth")) {
+      for (const id of await store.listAccountIds("oauth")) {
         try {
           await runAutopilotFor(store, id, now, pollAccount);
         } catch (err) {
@@ -125,13 +125,13 @@ export function startSchedulers(
   };
   setInterval(autopilotTick, 60_000).unref();
 
-  const retentionTick = () => {
+  const retentionTick = async () => {
     try {
-      for (const id of store.listAccountIds()) {
+      for (const id of await store.listAccountIds()) {
         try {
-          const days = store.getSettings(id).history.retentionDays;
+          const days = (await store.getSettings(id)).history.retentionDays;
           if (days > 0) {
-            const removed = store.pruneOlderThan(id, new Date(Date.now() - days * 86_400_000).toISOString());
+            const removed = await store.pruneOlderThan(id, new Date(Date.now() - days * 86_400_000).toISOString());
             if (removed) console.log(`[retention] pruned ${removed} rows for ${id}`);
           }
         } catch (err) {
@@ -157,33 +157,33 @@ export async function runAutopilotFor(
   pollAccount?: (store: Store, accountId: string) => Promise<unknown>,
   start: typeof startWindow = startWindow
 ): Promise<"fired" | "skipped" | "failed" | null> {
-  const settings = store.getSettings(accountId);
+  const settings = await store.getSettings(accountId);
   if (settings.autopilot.mode === "off") return null;
-  const fired = store.autopilotSlotKeys(accountId, new Date(now.getTime() - 2 * 86_400_000).toISOString());
+  const fired = await store.autopilotSlotKeys(accountId, new Date(now.getTime() - 2 * 86_400_000).toISOString());
   const slot = dueSlot(settings, now, fired);
   if (!slot) return null;
   // Claim the slot first so a second tick can never double-fire it. Failed
   // slots are re-claimable (a few attempts) and a crash mid-send goes stale.
-  if (!store.claimAutopilotSlot(accountId, slot.key)) return null;
+  if (!(await store.claimAutopilotSlot(accountId, slot.key))) return null;
 
-  const latest = store.latestSnapshot(accountId);
+  const latest = await store.latestSnapshot(accountId);
   const decision = decideSlot(latest?.fiveHour?.resetsAt ?? null, now);
   if (decision.action === "skip") {
-    store.updateAutopilotRun(accountId, slot.key, "skipped", decision.reason);
+    await store.updateAutopilotRun(accountId, slot.key, "skipped", decision.reason);
     return "skipped";
   }
-  const account = store.getAccount(accountId);
+  const account = await store.getAccount(accountId);
   if (!account) return null;
   try {
     const token = await store.getValidAccessToken(account);
     await start({ access_token: token });
     const label = settings.autopilot.mode === "fixed" ? "Scheduled" : `Autopilot window ${slot.index + 1}`;
-    store.updateAutopilotRun(accountId, slot.key, "fired", `${label} started`);
-    store.addNotification(accountId, "window_started", `${label}: a fresh 5-hour window just opened.`);
+    await store.updateAutopilotRun(accountId, slot.key, "fired", `${label} started`);
+    await store.addNotification(accountId, "window_started", `${label}: a fresh 5-hour window just opened.`);
     if (pollAccount) pollAccount(store, accountId).catch(() => undefined);
     return "fired";
   } catch (err) {
-    store.updateAutopilotRun(accountId, slot.key, "failed", String(err instanceof Error ? err.message : err).slice(0, 300));
+    await store.updateAutopilotRun(accountId, slot.key, "failed", String(err instanceof Error ? err.message : err).slice(0, 300));
     console.error(`[autopilot] start failed for ${accountId}:`, String(err));
     return "failed";
   }

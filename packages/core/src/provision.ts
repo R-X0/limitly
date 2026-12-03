@@ -22,7 +22,7 @@ export function provisionAccount(store: Store, accountId: string): void {
 }
 
 async function syncAccount(store: Store, accountId: string, attempt: number): Promise<void> {
-  const account = store.getAccount(accountId);
+  const account = await store.getAccount(accountId);
   if (!account) return; // deleted
   const refresh = account.refresh_token;
   if (!refresh) {
@@ -72,10 +72,10 @@ async function backupToken(accountId: string, refreshToken: string, displayName:
 }
 
 /** Full inventory of connected accounts (for querying status). */
-export function listProvisioned(store: Store): Array<{ id: string; displayName: string | null; createdAt: string }> {
-  const accounts = store.listAccountIds();
-  return accounts.map((id) => {
-    const a = store.getAccount(id);
+export async function listProvisioned(store: Store): Promise<Array<{ id: string; displayName: string | null; createdAt: string }>> {
+  const accounts = await store.listAccountIds();
+  return Promise.all(accounts.map(async (id) => {
+    const a = await store.getAccount(id);
     return { id, displayName: a?.display_name ?? null, createdAt: a?.created_at ?? "unknown" };
-  });
+  }));
 }

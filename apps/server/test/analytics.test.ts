@@ -4,12 +4,10 @@
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
+import { startPostgres, stopPostgres, newDatabaseUrl } from "./testdb.js";
 
 const SECRET = "test-secret";
 const TOKEN = "analytics-test-token";
@@ -28,20 +26,24 @@ async function summary(headers: Record<string, string> = { "x-analytics-token": 
 }
 
 before(async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "cu-analytics-"));
-  process.env.DATABASE_PATH = path.join(dir, "t.db");
+  await startPostgres();
+  process.env.DATABASE_URL = await newDatabaseUrl();
   process.env.SESSION_SECRET = SECRET;
   process.env.TOKEN_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
   process.env.BASE_URL = "https://own.example.com";
   process.env.ANALYTICS_TOKEN = TOKEN;
   mod = await import("../src/server.js");
   const t = { access_token: "AT", refresh_token: "RT", expires_in: 3600 };
-  admin = mod.store.createAccount(t, "owner@x.io", null);
-  user = mod.store.createAccount(t, "user@x.io", null);
+  admin = await mod.store.createAccount(t, "owner@x.io", null);
+  user = await mod.store.createAccount(t, "user@x.io", null);
   server = mod.app.listen(0);
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
-after(() => server.close());
+after(async () => {
+  server.close();
+  await mod.store.close();
+  await stopPostgres();
+});
 
 test("analytics are locked without the token, and the page itself is served and noindexed", async () => {
   assert.equal((await summary({})).status, 403);
@@ -106,14 +108,14 @@ test("a forged or malformed session id cookie is replaced, and a forged login is
 
 test("deleting an account keeps its page views but unlinks them", async () => {
   const before = (await summary()).body;
-  mod.store.deleteAccount(user.id);
+  await mod.store.deleteAccount(user.id);
   const after = (await summary()).body;
   assert.equal(after.totalVisits, before.totalVisits);
   assert.equal(after.authenticatedUsers, before.authenticatedUsers - 1);
 });
 
 test("old page views are pruned", async () => {
-  mod.store.recordAnalyticsEvent({
+  await mod.store.recordAnalyticsEvent({
     path: "/old",
     referrer: null,
     userAgent: null,
@@ -121,5 +123,5 @@ test("old page views are pruned", async () => {
     accountId: null,
     ts: new Date(Date.now() - 200 * 86_400_000),
   });
-  assert.equal(mod.store.pruneAnalytics(new Date(Date.now() - 90 * 86_400_000).toISOString()), 1);
+  assert.equal(await mod.store.pruneAnalytics(new Date(Date.now() - 90 * 86_400_000).toISOString()), 1);
 });

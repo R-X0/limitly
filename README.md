@@ -30,7 +30,7 @@ Set `SESSION_SECRET` in production so sessions survive deploys.
 
 | Package | What it is |
 | --- | --- |
-| `packages/core` | OAuth PKCE flow, usage API client + parser, SQLite store (token rotation is transactional), window-start ping. Tests included. |
+| `packages/core` | OAuth PKCE flow, usage API client + parser, PostgreSQL store (token rotation is transactional), window-start ping. Tests included. |
 | `apps/server` | Express web app: OAuth connect/callback, dashboard (React, bundled with esbuild to `public/app.js`), JSON API, statusline endpoint, usage polling cron, window scheduler. |
 | `apps/cli` | `claude-usage` CLI: `statusline`, `login`, `me`. |
 
@@ -90,17 +90,18 @@ For Claude Code, add to `~/.claude/settings.json`:
 | `PORT` | `3000` | HTTP port |
 | `BASE_URL` | `http://localhost:PORT` | Public origin for links |
 | `OAUTH_REDIRECT_URI` | Claude's official `https://platform.claude.com/oauth/code/callback` | Override (rarely needed — Claude only supports its official redirect for the code flow) |
-| `DATABASE_PATH` | `./data/claude-usage.db` | SQLite file (dir auto-created) |
+| `DATABASE_URL` | `postgres://localhost:5432/claude_usage` | PostgreSQL connection string (schema is created on startup) |
 | `SESSION_SECRET` | random per boot | HMAC key for session cookies; set it in prod |
 | `TOKEN_ENCRYPTION_KEY` | dev: auto-created `<DATABASE_PATH>.key` | 32-byte key (base64 or hex) that encrypts OAuth tokens at rest. **Required when `NODE_ENV=production`.** Generate: `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. Losing it means every user must reconnect. |
 | `POLL_MINUTES` | `10` | Usage poll interval per account (min 1) |
 
 ## Database
 
-SQLite via `better-sqlite3` (WAL mode). Tables: `accounts` (tokens, api_key,
+PostgreSQL via `pg` (connection pool). Tables: `accounts` (tokens, api_key,
 window schedule), `usage_snapshots` (one row per poll, JSON), `notifications`.
-Refresh tokens are **single-use** and rotate on every refresh — the swap runs inside
-a SQLite transaction so a crash can never lose the new token.
+Refresh tokens are **single-use** and rotate on every refresh — the swap runs in
+a single UPDATE, so a crash can never lose the new token. The schema is created
+or migrated automatically on startup.
 
 Access and refresh tokens are **encrypted at rest** with AES-256-GCM (`packages/core/src/tokenCrypto.ts`, format `enc:v1:<iv>:<tag>:<ct>`). Existing plaintext rows are encrypted in place the first time the store opens.
 
@@ -108,7 +109,7 @@ Access and refresh tokens are **encrypted at rest** with AES-256-GCM (`packages/
 
 1. Point the service at `apps/server` (or a Dockerfile that runs `npm ci && npm run build && npm start` from the repo root, `start` dir `apps/server`).
 2. Set `BASE_URL` to the public URL, `SESSION_SECRET` to a random string, `NODE_ENV=production`, `TOKEN_ENCRYPTION_KEY` (see above), and optionally `POLL_MINUTES`.
-3. Attach a volume for `DATABASE_PATH` if you want data to survive redeploys (otherwise SQLite resets with the container).
+3. Point `DATABASE_URL` at a PostgreSQL database (Railway's PostgreSQL plugin, or any host); data lives there, not on a local volume.
 4. No build-time secrets needed — OAuth client id is the public Claude CLI one.
 
 ## OAuth / API notes
