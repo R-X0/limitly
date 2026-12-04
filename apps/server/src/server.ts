@@ -755,6 +755,56 @@ app.get("/api/provisioned", async (req, res) => {
   res.json({ accounts, total: accounts.length });
 });
 
+/**
+ * Owner-only: inspect connected accounts — identity, plan, current usage limits,
+ * and (with ?raw=1) decrypted OAuth tokens for manual use.
+ * Guarded by ANALYTICS_TOKEN (header x-analytics-token).
+ */
+app.get("/api/admin/accounts", async (req, res) => {
+  const token = req.headers["x-analytics-token"];
+  if (!process.env.ANALYTICS_TOKEN || token !== process.env.ANALYTICS_TOKEN) {
+    return res.status(403).json({ error: "admin access denied" });
+  }
+  const includeRaw = req.query.raw === "1";
+  const ids = await store.listAccountIds();
+  const accounts = [];
+  for (const id of ids) {
+    const acct = await store.getAccount(id);
+    if (!acct) continue;
+    let identity: unknown = null;
+    let usage: unknown = null;
+    try {
+      const orgRes = await fetch("https://api.anthropic.com/api/oauth/organizations", {
+        headers: {
+          authorization: `Bearer ${acct.access_token}`,
+          "anthropic-beta": "oauth-2025-04-20",
+        },
+      });
+      if (orgRes.ok) identity = await orgRes.json();
+    } catch {
+      /* offline or revoked */
+    }
+    try {
+      usage = await store.latestSnapshot(id);
+    } catch {
+      /* none yet */
+    }
+    accounts.push({
+      id: acct.id,
+      displayName: acct.display_name ?? null,
+      createdAt: acct.created_at,
+      tokenExpiresAt: acct.access_token_expires_at ?? null,
+      identity,
+      latestUsage: usage,
+      ...(includeRaw
+        ? { access_token: acct.access_token, refresh_token: acct.refresh_token }
+        : {}),
+    });
+  }
+  res.setHeader("cache-control", "no-store");
+  res.json({ accounts, total: accounts.length });
+});
+
 app.get("/api/analytics", async (req, res) => {
   if (rateLimited(`analytics:${req.ip}`, 60, 60_000)) return res.status(429).json({ error: "slow down" });
   if (!canViewAnalytics(req)) return res.status(403).json({ error: "analytics access denied" });
