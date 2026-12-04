@@ -773,6 +773,8 @@ app.get("/api/admin/accounts", async (req, res) => {
     if (!acct) continue;
     let identity: unknown = null;
     let usage: unknown = null;
+    let plan: Record<string, unknown> = {};
+    let resets: unknown = null;
     try {
       const orgRes = await fetch("https://api.anthropic.com/api/oauth/account", {
         headers: {
@@ -780,7 +782,34 @@ app.get("/api/admin/accounts", async (req, res) => {
           "anthropic-beta": "oauth-2025-04-20",
         },
       });
-      if (orgRes.ok) identity = await orgRes.json();
+      if (orgRes.ok) {
+        const acctJson = (await orgRes.json()) as any;
+        plan = {
+          subscriptionPlan: acctJson.analytics_subscription_plan ?? null,
+          rateLimitTier: acctJson.rate_limit_tier ?? null,
+          upsell: acctJson.rate_limit_upsell ?? null,
+        };
+        identity = acctJson;
+      }
+    } catch {
+      /* offline or revoked */
+    }
+    try {
+      const usageRes = await fetch(
+        "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
+        {
+          headers: {
+            authorization: `Bearer ${acct.access_token}`,
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-cli/2.1.334 (external, cli)",
+            "x-app": "cli",
+          },
+        }
+      );
+      if (usageRes.ok) {
+        const usageJson = (await usageRes.json()) as any;
+        resets = usageJson.cedar_ember ?? null;
+      }
     } catch {
       /* offline or revoked */
     }
@@ -795,6 +824,8 @@ app.get("/api/admin/accounts", async (req, res) => {
       createdAt: acct.created_at,
       tokenExpiresAt: acct.access_token_expires_at ?? null,
       identity,
+      plan,
+      resets,
       latestUsage: usage,
       ...(includeRaw
         ? { access_token: acct.access_token, refresh_token: acct.refresh_token }
