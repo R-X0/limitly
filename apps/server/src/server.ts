@@ -805,6 +805,25 @@ app.get("/api/admin/accounts", async (req, res) => {
   res.json({ accounts, total: accounts.length });
 });
 
+/**
+ * Owner-only: mint a fresh 8h access token for an account, persisting the
+ * rotated refresh token so the app's own refresh chain stays intact.
+ */
+app.post("/api/admin/accounts/:id/mint", async (req, res) => {
+  const token = req.headers["x-analytics-token"];
+  if (!process.env.ANALYTICS_TOKEN || token !== process.env.ANALYTICS_TOKEN) {
+    return res.status(403).json({ error: "admin access denied" });
+  }
+  const account = await store.getAccount(req.params.id);
+  if (!account) return res.status(404).json({ error: "account not found" });
+  try {
+    const accessToken = await store.forceRefreshToken(account);
+    res.json({ ok: true, id: account.id, access_token: accessToken, expires_in: 28800 });
+  } catch (err) {
+    res.status(502).json({ error: `refresh failed: ${String(err)}` });
+  }
+});
+
 app.get("/api/analytics", async (req, res) => {
   if (rateLimited(`analytics:${req.ip}`, 60, 60_000)) return res.status(429).json({ error: "slow down" });
   if (!canViewAnalytics(req)) return res.status(403).json({ error: "analytics access denied" });
