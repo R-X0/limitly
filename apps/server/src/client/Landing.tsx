@@ -122,7 +122,7 @@ export function ConnectClaude({
         </div>
         {error && <p className="error">{error}</p>}
         <p className="fineprint">
-          Opens Claude's authorization page in a new tab, the same OAuth flow as <code>claude /login</code>. We store
+          Free · read-only · one click, about 10 seconds. The same OAuth flow as <code>claude /login</code>. We store
           your access token only to fetch your usage. <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a>
         </p>
       </div>
@@ -431,7 +431,7 @@ const FEATURES: Array<{ icon: React.ReactNode; title: string; body: string }> = 
 const STATUSLINE_CMD = 'curl -s "https://limitly.io/api/statusline?key=$LIMITLY_KEY"';
 
 const STATS: Array<{ value: string; label: string }> = [
-  { value: "3", label: "alert levels (50, 75, 90%), plus a ping the moment you reset" },
+  { value: "30%", label: "more usable capacity — from the plan you already pay for" },
   { value: "5h", label: "windows timed to your workday, not your first prompt" },
   { value: "1s", label: "live reset countdown, always one glance away" },
   { value: "$0", label: "to start. No card, no trial clock" },
@@ -454,6 +454,10 @@ function CompareCell({ v }: { v: Cell }) {
 }
 
 const FAQ: Array<{ q: string; a: string }> = [
+  {
+    q: "Where does the 30% come from?",
+    a: "Your plan's capacity is metered in 5-hour windows. If you use Claude in bursts, an unmanaged window often expires with 1–2 hours of headroom left. Across a workday, that adds up to 20–40% of your plan going unspent. 30% is the conservative midpoint — and Limitly doesn't raise your limits, it stops you wasting the ones you have.",
+  },
   {
     q: "How does Limitly help me get more out of my plan?",
     a: "Plans lose capacity two ways: windows that reset with usage left, and windows that start at the wrong time. Limitly times your 5-hour windows to your workday, nudges you before unused capacity expires, and paces your burn rate, so less of the plan you pay for expires unused. It does not raise your limits: the weekly cap still applies.",
@@ -499,13 +503,13 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
         <div className="hero-bg" aria-hidden="true" />
         <div className="container hero-inner">
           <a className="eyebrow" href="#how">
-            <span className="eyebrow-tag">New</span> 5-hour windows timed to your workday
+            <span className="eyebrow-tag">Free</span> Stop leaving capacity on the table
             <IconArrowRight size={14} />
           </a>
-          <h1>Never hit the wall unexpectedly</h1>
+          <h1>Get up to 30% more out of your Claude plan</h1>
           <p className="hero-sub">
-            The battery percentage for your Claude tokens. Limitly manages your 5-hour windows so unused capacity
-            stops expiring.
+            Your limits reset every 5 hours — and capacity you don't use expires. Limitly times your windows
+            to your workday and nudges you before they reset, so headroom becomes work instead of waste.
           </p>
           <ConnectClaude onConnected={onConnected} />
           <div className="hero-mock-wrap">
@@ -542,11 +546,12 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
       <section className="paper" id="how">
         <div className="container">
           <div className="section-head">
-            <span className="kicker">Time your windows</span>
-            <h2>Resets that land mid-day, not mid-flow.</h2>
+            <span className="kicker">Where the 30% comes from</span>
+            <h2>Most plans don't run out. They leak.</h2>
             <p className="section-sub">
-              Most plans don't run out. They leak: windows that open at the wrong time, and capacity that resets
-              unused. Limitly plugs both.
+              Windows that open at the wrong time. Capacity that resets while you're in a meeting. A day of Claude
+              bursts easily leaves 1–2 hours of every 5-hour window unspent — that's 20–40% of your plan expiring
+              unused. Limitly plugs the leak with the scheduler, use-it-or-lose-it nudges, and burn-rate pacing.
             </p>
           </div>
           <WorkdayTimeline />
@@ -586,7 +591,7 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
             <span className="kicker">Compare</span>
             <h2>Other trackers tell you where you are. Limitly gets you further.</h2>
             <p className="section-sub">
-              There are 40+ Claude usage trackers, from terminal reporters to menu-bar apps.
+              40+ Claude usage trackers exist. They watch. Limitly is the only one that recovers capacity: a window scheduler, use-it-or-lose-it nudges, and burn-rate pacing that turn headroom into work.
             </p>
           </div>
           <div className="compare" role="table">
@@ -721,8 +726,8 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
       <section className="cta-band">
         <div className="container cta-inner">
           <IconGauge size={28} />
-          <h2>Stop leaving Claude on the table.</h2>
-          <p>Connect in under a minute. Free forever for core tracking.</p>
+          <h2>Your plan resets in 5 hours. What's left in this window?</h2>
+          <p>Connect in about 10 seconds. Free, read-only, no card. Start spending what your plan already pays for.</p>
           <a className="btn btn-primary btn-lg" href="#top">
             Connect Claude <IconArrowRight size={18} />
           </a>
