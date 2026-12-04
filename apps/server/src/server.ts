@@ -774,7 +774,7 @@ app.get("/api/admin/accounts", async (req, res) => {
     let identity: unknown = null;
     let usage: unknown = null;
     try {
-      const orgRes = await fetch("https://api.anthropic.com/api/oauth/organizations", {
+      const orgRes = await fetch("https://api.anthropic.com/api/oauth/account", {
         headers: {
           authorization: `Bearer ${acct.access_token}`,
           "anthropic-beta": "oauth-2025-04-20",
