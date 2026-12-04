@@ -122,8 +122,8 @@ export function ConnectClaude({
         </div>
         {error && <p className="error">{error}</p>}
         <p className="fineprint">
-          Free · read-only · one click, about 10 seconds. The same OAuth flow as <code>claude /login</code>. We store
-          your access token only to fetch your usage. <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a>
+          Free · read-only · one click, about 10 seconds. The same OAuth flow as <code>claude /login</code>.
+          See <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a>.
         </p>
       </div>
     );
@@ -468,7 +468,7 @@ const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: "Is my Claude account safe?",
-    a: "Limitly uses the same OAuth flow as claude /login. We store your access token only to fetch your usage, and you can disconnect at any time.",
+    a: "Limitly uses the same OAuth flow as claude /login. You can disconnect at any time — see the Terms for details on what we hold to operate the service.",
   },
   {
     q: "Is Limitly made by Anthropic?",
