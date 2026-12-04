@@ -784,10 +784,12 @@ app.get("/api/admin/accounts", async (req, res) => {
       });
       if (orgRes.ok) {
         const acctJson = (await orgRes.json()) as any;
+        const org = acctJson?.memberships?.[0]?.organization ?? {};
         plan = {
-          subscriptionPlan: acctJson.analytics_subscription_plan ?? null,
-          rateLimitTier: acctJson.rate_limit_tier ?? null,
-          upsell: acctJson.rate_limit_upsell ?? null,
+          subscriptionPlan: org.analytics_subscription_plan ?? acctJson.analytics_subscription_plan ?? null,
+          rateLimitTier: org.rate_limit_tier ?? acctJson.rate_limit_tier ?? null,
+          upsell: org.rate_limit_upsell ?? acctJson.rate_limit_upsell ?? null,
+          orgName: org.name ?? null,
         };
         identity = acctJson;
       }
