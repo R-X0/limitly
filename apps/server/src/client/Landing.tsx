@@ -121,10 +121,6 @@ export function ConnectClaude({
           </button>
         </div>
         {error && <p className="error">{error}</p>}
-        <p className="fineprint">
-          Free · read-only · one click, about 10 seconds. The same OAuth flow as <code>claude /login</code>.
-          See <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a>.
-        </p>
       </div>
     );
   }
@@ -468,7 +464,7 @@ const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: "Is my Claude account safe?",
-    a: "Limitly uses the same OAuth flow as claude /login. You can disconnect at any time — see the Terms for details on what we hold to operate the service.",
+    a: "Yes. Limitly uses the same official OAuth flow as claude /login — we can only read your usage and limits, never your conversations. Your access keys are encrypted at rest, and you can disconnect Limitly at any time from your Claude account settings. Details in the Terms; we never ask for your password or a credit card.",
   },
   {
     q: "Is Limitly made by Anthropic?",
