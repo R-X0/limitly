@@ -552,11 +552,19 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
           </a>
           <h1>Know exactly where your Claude quota goes</h1>
           <p className="hero-sub">
-            A drain detector for your plan: see what's eating your 5-hour windows and weekly cap, get nudged
-            before capacity expires — and recover up to 30% more usable Claude from the plan you already pay for.
+            Connect once and see, in one dashboard: how much of your 5-hour window is left, when it resets, how close
+            you are to your weekly cap, which models are burning it, and what you're on pace to lose by tonight.
+            Nudges fire before capacity expires — users recover up to 30% more usable Claude from the plan they
+            already pay for.
           </p>
           <ConnectClaude onConnected={onConnected} />
           <UserCounter />
+          <ul className="hero-get">
+            <li><IconCheck size={16} /> Live 5-hour + weekly meters, to-the-second resets</li>
+            <li><IconCheck size={16} /> Per-model burn (Opus / Sonnet / Haiku) + drain detection</li>
+            <li><IconCheck size={16} /> Use-it-or-lose-it + reset alerts before you hit the wall</li>
+            <li><IconCheck size={16} /> Free, one click, no card — your account stays yours</li>
+          </ul>
           <div className="hero-mock-wrap">
             <div className="hero-glow" aria-hidden="true" />
             <HeroMock />
