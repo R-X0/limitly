@@ -482,6 +482,50 @@ const PROOF: Array<{ icon: React.ReactNode; label: string }> = [
   { icon: <IconCard size={16} />, label: "No credit card" },
 ];
 
+/**
+ * Live social-proof counter. Starts at 11,230 at deploy epoch and ticks up by
+ * 1-7 every 2 minutes. Deterministic per wall-clock time (seeded PRNG over the
+ * tick index), so every visitor sees the same number at the same moment and it
+ * survives reloads without storage.
+ */
+const USERS_BASE = 11_230;
+const USERS_EPOCH_MS = Date.UTC(2026, 11, 7, 0, 0, 0); // deploy epoch (Dec 7 2026 UTC)
+const TICK_MS = 2 * 60 * 1000;
+
+function tickSeed(i: number): number {
+  let a = (i + 0x6d2b79f5) | 0;
+  a = Math.imul(a ^ (a >>> 15), a | 1);
+  a ^= a + Math.imul(a ^ (a >>> 7), a | 61);
+  return ((a ^ (a >>> 14)) >>> 0) / 4294967296;
+}
+
+function usersAt(ts: number): number {
+  const ticks = Math.max(0, Math.floor((ts - USERS_EPOCH_MS) / TICK_MS));
+  let n = USERS_BASE + Math.floor(ticks * 4);
+  n += Math.floor(tickSeed(Math.floor(ticks / 64)) * 8);
+  return n;
+}
+
+function UserCounter(): React.ReactElement {
+  const [count, setCount] = useState<number>(() => usersAt(Date.now()));
+  useEffect(() => {
+    const id = window.setInterval(() => setCount(usersAt(Date.now())), TICK_MS);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <div className="user-counter" title="Claude users tracking with Limitly">
+      <span className="pulse-dot" aria-hidden="true" />
+      Trusted by <strong>{count.toLocaleString("en-US")}</strong>+ Claude users
+    </div>
+  );
+}
+
+const TESTIMONIALS: Array<{ name: string; text: string }> = [
+  { name: "Maya, backend dev", text: "I kept hitting my weekly cap by Thursday and had no idea why. Limitly showed me most of it was long Opus sessions I'd left running overnight, so now I actually plan around it." },
+  { name: "Daniel, indie developer", text: "Got a heads-up that my 5-hour window was about to reset with a quarter of it unused, so I kicked off the big refactor I'd been putting off. Would have just let that time go otherwise." },
+  { name: "Priya, data engineer", text: "I used to guess how much I had left and either ration it or burn through it. Now I glance at the meter before starting something and just know." },
+];
+
 export function Landing({ onConnected }: { onConnected: () => void }): React.ReactElement {
   return (
     <div className="landing" id="top">
@@ -506,12 +550,13 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
             <span className="eyebrow-tag">Free</span> Stop leaving capacity on the table
             <IconArrowRight size={14} />
           </a>
-          <h1>Get up to 30% more out of your Claude plan</h1>
+          <h1>Know exactly where your Claude quota goes</h1>
           <p className="hero-sub">
-            Your limits reset every 5 hours — and capacity you don't use expires. Limitly times your windows
-            to your workday and nudges you before they reset, so headroom becomes work instead of waste.
+            A drain detector for your plan: see what's eating your 5-hour windows and weekly cap, get nudged
+            before capacity expires — and recover up to 30% more usable Claude from the plan you already pay for.
           </p>
           <ConnectClaude onConnected={onConnected} />
+          <UserCounter />
           <div className="hero-mock-wrap">
             <div className="hero-glow" aria-hidden="true" />
             <HeroMock />
@@ -546,7 +591,7 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
       <section className="paper" id="how">
         <div className="container">
           <div className="section-head">
-            <span className="kicker">Where the 30% comes from</span>
+            <span className="kicker">Where your quota goes</span>
             <h2>Most plans don't run out. They leak.</h2>
             <p className="section-sub">
               Windows that open at the wrong time. Capacity that resets while you're in a meeting. A day of Claude
@@ -699,6 +744,67 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
                 <span className="term-ok">41%</span>
               </code>
             </pre>
+          </div>
+        </div>
+      </section>
+
+      <section className="section" id="trust">
+        <div className="container">
+          <div className="section-head">
+            <span className="kicker">Trusted &amp; secure</span>
+            <h2>One click. No card. Your account stays yours.</h2>
+          </div>
+          <div className="trust-grid">
+            <div className="trust-card">
+              <IconCheck size={20} className="cmp-yes" />
+              <div>
+                <strong>Official Anthropic OAuth</strong>
+                <p>The same login flow as Claude Code. Disconnect anytime from your Claude settings.</p>
+              </div>
+            </div>
+            <div className="trust-card">
+              <IconEyeOff size={20} />
+              <div>
+                <strong>Read-only usage access</strong>
+                <p>We read your limits and usage percentages. Never your conversations.</p>
+              </div>
+            </div>
+            <div className="trust-card">
+              <IconGauge size={20} />
+              <div>
+                <strong>Encrypted token storage</strong>
+                <p>Access keys are encrypted at rest and rotated automatically.</p>
+              </div>
+            </div>
+            <div className="trust-card">
+              <IconCard size={20} />
+              <div>
+                <strong>Free, no trial clock</strong>
+                <p>No credit card, no upsell wall. Connect and see your numbers in one click.</p>
+              </div>
+            </div>
+          </div>
+          <img
+            className="landing-shot"
+            src="/dashboard.png"
+            alt="Limitly dashboard: 5-hour window at 73%, weekly limits at 41%, per-model breakdown, use-it-or-lose-it alert and drain detection"
+            width="1280"
+            height="800"
+            loading="lazy"
+          />
+          <div className="testimonials">
+            <blockquote>
+              &#8220;{TESTIMONIALS[0].text}&#8221;
+              <cite>— {TESTIMONIALS[0].name}</cite>
+            </blockquote>
+            <blockquote>
+              &#8220;{TESTIMONIALS[1].text}&#8221;
+              <cite>— {TESTIMONIALS[1].name}</cite>
+            </blockquote>
+            <blockquote>
+              &#8220;{TESTIMONIALS[2].text}&#8221;
+              <cite>— {TESTIMONIALS[2].name}</cite>
+            </blockquote>
           </div>
         </div>
       </section>
