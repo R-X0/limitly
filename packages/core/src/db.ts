@@ -18,6 +18,7 @@ import { parseUsage } from "./usage";
 import { decryptToken, encryptToken, isEncrypted, resolveEncryptionKey } from "./tokenCrypto";
 import { DEFAULT_SETTINGS, withDefaults } from "./settings";
 import type { Settings } from "./settings";
+import type { DrainEvent, DrainKind, DrainScope } from "./drain";
 
 export interface Account {
   id: string;
@@ -46,6 +47,19 @@ export interface SnapshotRow {
   account_id: string;
   fetched_at: string;
   data: string; // JSON UsageSnapshot
+}
+
+export interface DrainEventRow {
+  id: number;
+  account_id: string;
+  detected_at: string;
+  kind: DrainKind;
+  scope: DrainScope;
+  from_pct: number;
+  to_pct: number;
+  minutes: number | null;
+  note: string;
+  created_at: string;
 }
 
 export interface NotificationRow {
@@ -207,6 +221,20 @@ export class Store {
         utm_source TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_analytics_ts ON analytics_events (ts);
+      CREATE TABLE IF NOT EXISTS drain_events (
+        id SERIAL PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id),
+        detected_at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT '5h',
+        from_pct DOUBLE PRECISION NOT NULL,
+        to_pct DOUBLE PRECISION NOT NULL,
+        minutes INTEGER,
+        note TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (account_id, kind, scope, detected_at)
+      );
+      CREATE INDEX IF NOT EXISTS idx_drain_account_time ON drain_events (account_id, detected_at);
     `);
     await this.migratePlaintextTokens();
   }
@@ -560,7 +588,48 @@ export class Store {
       accountId,
       beforeIso,
     ]);
-    return a + (n.rowCount ?? 0) + (r.rowCount ?? 0);
+    const d = await this.pool.query("DELETE FROM drain_events WHERE account_id = $1 AND detected_at < $2", [
+      accountId,
+      beforeIso,
+    ]);
+    return a + (n.rowCount ?? 0) + (r.rowCount ?? 0) + (d.rowCount ?? 0);
+  }
+
+  /** The newest reading strictly before `beforeIso`, if any. */
+  async snapshotBefore(accountId: string, beforeIso: string): Promise<{ fetchedAt: string; snapshot: UsageSnapshot } | null> {
+    const rows = await this.q<{ fetched_at: string; data: string }>(
+      "SELECT fetched_at, data FROM usage_snapshots WHERE account_id = $1 AND fetched_at < $2 ORDER BY fetched_at DESC LIMIT 1",
+      [accountId, beforeIso]
+    );
+    return rows[0] ? { fetchedAt: rows[0].fetched_at, snapshot: JSON.parse(rows[0].data) as UsageSnapshot } : null;
+  }
+
+  // ---- drain detector ----
+
+  /** Store a drain event unless the same one exists. Returns true when inserted. */
+  async addDrainEvent(accountId: string, e: DrainEvent): Promise<boolean> {
+    await this.ready;
+    const res = await this.pool.query(
+      `INSERT INTO drain_events (account_id, detected_at, kind, scope, from_pct, to_pct, minutes, note, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING`,
+      [accountId, e.detectedAt, e.kind, e.scope, e.fromPct, e.toPct, e.minutes, e.note, new Date().toISOString()]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async listDrainEvents(accountId: string, limit = 20): Promise<DrainEventRow[]> {
+    return this.q<DrainEventRow>(
+      "SELECT * FROM drain_events WHERE account_id = $1 ORDER BY detected_at DESC, id DESC LIMIT $2",
+      [accountId, limit]
+    );
+  }
+
+  async lastDrainEventAt(accountId: string, kind: DrainKind, scope: DrainScope): Promise<string | null> {
+    const rows = await this.q<{ detected_at: string }>(
+      "SELECT detected_at FROM drain_events WHERE account_id = $1 AND kind = $2 AND scope = $3 ORDER BY detected_at DESC LIMIT 1",
+      [accountId, kind, scope]
+    );
+    return rows[0]?.detected_at ?? null;
   }
 
   // ---- notifications (v2) ----
@@ -683,7 +752,7 @@ export class Store {
   /** Permanently delete an account and everything stored for it. */
   async deleteAccount(accountId: string): Promise<void> {
     await this.tx(async (client) => {
-      for (const table of ["usage_snapshots", "notifications", "account_settings", "autopilot_runs", "ping_settings", "weather_votes"]) {
+      for (const table of ["usage_snapshots", "notifications", "account_settings", "autopilot_runs", "ping_settings", "weather_votes", "drain_events"]) {
         await client.query(`DELETE FROM ${table} WHERE account_id = $1`, [accountId]);
       }
       // Page views stay (they are site traffic), but no longer point at the deleted account.

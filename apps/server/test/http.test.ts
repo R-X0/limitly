@@ -121,3 +121,17 @@ test("accounts are only listed and switchable within this browser's signed list"
   });
   assert.equal(both.status, 200);
 });
+
+test("GET /api/drain needs the browser session and only returns this account's drain events", async () => {
+  await mod.store.addDrainEvent(alice.id, {
+    kind: "fast_burn", scope: "5h", detectedAt: "2026-12-02T10:18:00.000Z",
+    fromPct: 30, toPct: 42, minutes: 18, note: "5-hour usage jumped from 30% to 42% in 18 min",
+  });
+  assert.equal((await fetch(`${base}/api/drain`)).status, 401);
+  assert.equal((await fetch(`${base}/api/drain?key=${alice.api_key}`)).status, 401, "the CLI key is not a dashboard session");
+  const mine = await (await fetch(`${base}/api/drain`, { headers: { cookie: session(alice.id) } })).json();
+  assert.equal(mine.accountId, alice.id);
+  assert.deepEqual(mine.events.map((e: any) => [e.kind, e.scope, e.fromPct, e.toPct, e.minutes]), [["fast_burn", "5h", 30, 42, 18]]);
+  const theirs = await (await fetch(`${base}/api/drain`, { headers: { cookie: session(bob.id) } })).json();
+  assert.deepEqual(theirs.events, []);
+});

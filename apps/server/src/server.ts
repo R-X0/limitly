@@ -52,6 +52,7 @@ import type { RawUsage, Settings, UsageSnapshot } from "@claude-usage/core";
 import { startSchedulers } from "./scheduler.js";
 import { deliverAlerts, postWebhook } from "./notify.js";
 import { ANALYTICS_PAGE } from "./analyticsPage.js";
+import { runDrainAnalysis } from "./drain.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const DATABASE_PATH = process.env.DATABASE_PATH ?? path.join(process.cwd(), "data", "claude-usage.db");
@@ -423,6 +424,27 @@ app.put("/api/dashboard/weather", async (req, res) => {
   res.json(await store.getWeather(account.id, now));
 });
 
+// ---- drain detector ----
+app.get("/api/drain", async (req, res) => {
+  const account = await requireAccount(req, res);
+  if (!account) return;
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+  const events = await store.listDrainEvents(account.id, limit);
+  res.json({
+    accountId: account.id,
+    events: events.map((e) => ({
+      id: e.id,
+      kind: e.kind,
+      scope: e.scope,
+      detectedAt: e.detected_at,
+      fromPct: e.from_pct,
+      toPct: e.to_pct,
+      minutes: e.minutes,
+      note: e.note,
+    })),
+  });
+});
+
 // ---- settings ----
 app.get("/api/settings", async (req, res) => {
   const account = await requireAccount(req, res);
@@ -646,6 +668,7 @@ app.post("/api/ingest", async (req, res) => {
     console.error(`[alerts] ${account.id}:`, String(err));
   }
   accountHealth.set(account.id, { lastError: null, lastSuccessAt: snapshot.fetchedAt });
+  await runDrainAnalysis(store, account.id);
   res.json({ ok: true });
 });
 
@@ -715,6 +738,7 @@ app.post("/api/poll", async (req, res) => {
   }
   try {
     const snapshot = await pollAccount(store, account.id);
+    if (snapshot) await runDrainAnalysis(store, account.id);
     res.json({ ok: true, snapshot });
   } catch (err) {
     res.status(502).json({ ok: false, error: String(err instanceof Error ? err.message : err) });

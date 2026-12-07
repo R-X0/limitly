@@ -197,7 +197,19 @@ export interface DashboardData {
   weather: Weather;
 }
 
+export interface DrainEvent {
+  id: number;
+  kind: "fast_burn" | "expired_unused";
+  scope: "5h" | "weekly";
+  detectedAt: string;
+  fromPct: number;
+  toPct: number;
+  minutes: number | null;
+  note: string;
+}
+
 export const api = {
+  drain: () => request<{ accountId: string; events: DrainEvent[] }>("GET", "/api/drain"),
   dashboard: () => request<DashboardData>("GET", "/api/dashboard"),
   savePings: (settings: PingSettings) => request<PingSettings>("PUT", "/api/dashboard/pings", settings),
   voteWeather: (tighter: boolean) => request<Weather>("PUT", "/api/dashboard/weather", { tighter }),

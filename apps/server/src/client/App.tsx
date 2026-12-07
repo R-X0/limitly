@@ -462,7 +462,7 @@ function Overview({ me, tz, reload }: { me: Me; tz: string; reload: () => void }
 
       </div>
 
-      <DashboardExtras data={dashboard} setData={setDashboard} snapshot={s} failed={extrasFailed} />
+      <DashboardExtras data={dashboard} setData={setDashboard} snapshot={s} failed={extrasFailed} accountId={me.accountId} tz={tz} />
 
       {s?.fetchedAt && (
         <p className="dash-updated">

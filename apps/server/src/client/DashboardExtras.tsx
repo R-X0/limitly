@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
-import type { DashboardData, PingSettings, Snapshot } from "./api.js";
-import { fmtClockTz, toast } from "./ui.js";
+import type { DashboardData, DrainEvent, PingSettings, Snapshot } from "./api.js";
+import { fmtClockTz, fmtDayTz, toast } from "./ui.js";
+import { IconFlame, IconHourglass } from "./icons.js";
 import { downloadUsageCard } from "./usageCard.js";
 
 const PINGS: Array<[keyof PingSettings, string]> = [
@@ -38,6 +39,65 @@ export function LimitForecast({ forecast, snapshot, tz }: {
       </div>
       {current && forecast?.resetsAt === Date.parse(window.resetsAt) && (
         <span className="chip">Confidence: {forecast.confidence}</span>
+      )}
+    </section>
+  );
+}
+
+/** "Fast burn: +12% in 18 min" / "Expired unused: 17% left at reset". */
+export function drainLabel(e: DrainEvent): string {
+  if (e.kind === "expired_unused") return `Expired unused: ${Math.round(100 - e.fromPct)}% left at reset`;
+  const jump = Math.round(e.toPct - e.fromPct);
+  return `Fast burn: +${jump}% in ${e.minutes ?? "?"} min${e.scope === "weekly" ? " (weekly)" : ""}`;
+}
+
+export function DrainDetector({ accountId, refreshKey, tz }: {
+  accountId: string | undefined;
+  /** Changes whenever a new reading arrives, so the list follows the dashboard. */
+  refreshKey: string | undefined;
+  tz: string;
+}) {
+  const [events, setEvents] = useState<DrainEvent[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    api.drain().then((result) => {
+      if (!active || (accountId && result.accountId !== accountId)) return;
+      setEvents(result.events.slice(0, 8));
+      setFailed(false);
+    }).catch(() => {
+      if (active) setFailed(true);
+    });
+    return () => { active = false; };
+  }, [accountId, refreshKey]);
+
+  return (
+    <section className="card drain-detector">
+      <div className="card-head">
+        <h2><IconFlame size={16} /> Drain detector</h2>
+        <span className="muted xs">jumps over 8% in 30 min · windows reset with over 15% left</span>
+      </div>
+      {failed ? (
+        <p className="empty">Drain events couldn't load. Try refreshing.</p>
+      ) : !events ? (
+        <p className="empty">Loading drain events…</p>
+      ) : events.length === 0 ? (
+        <p className="empty">No drains detected yet. Sudden usage spikes and wasted windows show up here.</p>
+      ) : (
+        <div className="drain-list">
+          {events.map((e) => (
+            <div key={e.id} className="alert-row">
+              <span className={`alert-icon tone-${e.kind === "fast_burn" ? "amber" : "warn"}`}>
+                {e.kind === "fast_burn" ? <IconFlame size={16} /> : <IconHourglass size={16} />}
+              </span>
+              <div className="alert-body">
+                <span className="alert-kind">{drainLabel(e)}</span>
+                <p>{e.note}</p>
+              </div>
+              <span className="muted small alert-time">{fmtDayTz(e.detectedAt, tz)} · {fmtClockTz(e.detectedAt, tz)}</span>
+            </div>
+          ))}
+        </div>
       )}
     </section>
   );
@@ -82,11 +142,13 @@ function useBrowserPings(accountId: string | undefined, pings: PingSettings | un
   }, [accountId, pings, snapshot]);
 }
 
-export function DashboardExtras({ data, setData, snapshot, failed }: {
+export function DashboardExtras({ data, setData, snapshot, failed, accountId, tz }: {
   data: DashboardData | null;
   setData: React.Dispatch<React.SetStateAction<DashboardData | null>>;
   snapshot: Snapshot | null;
   failed: boolean;
+  accountId: string | undefined;
+  tz: string;
 }) {
   const [savingPings, setSavingPings] = useState(false);
   const [voting, setVoting] = useState(false);
@@ -173,6 +235,7 @@ export function DashboardExtras({ data, setData, snapshot, failed }: {
           </p>
         </section>
       </div>
+      <DrainDetector accountId={accountId} refreshKey={snapshot?.fetchedAt} tz={tz} />
       {failed && <p className="muted small">Dashboard extras couldn't load. Try refreshing.</p>}
       <div className="card-actions">
         <button className="btn btn-ghost" disabled={!snapshot || downloading} onClick={() => void download()}>

@@ -10,6 +10,8 @@
  *     find the planned window start that is due (fixed hour, or the
  *     autopilot's workday plan), skip it when a window is already running,
  *     otherwise send the 1-token start request. Every slot is logged once.
+ *     After every successful poll the drain detector analyzes the new reading
+ *     (fast burns, windows that expired with capacity unused).
  *  3. Retention — hourly, delete snapshots older than each account's
  *     retention setting.
  */
@@ -26,6 +28,7 @@ import {
   decideSlot,
 } from "@claude-usage/core";
 import type { BackoffState } from "@claude-usage/core";
+import { runDrainAnalysis } from "./drain.js";
 
 interface AccountPollState {
   smart: SmartPollPolicy;
@@ -67,6 +70,7 @@ export function startSchedulers(
     if (!shouldPoll(st.backoff, nowMs) || nowMs < st.nextDueMs) return;
     try {
       const snapshot = await pollAccount(store, accountId);
+      if (snapshot) await runDrainAnalysis(store, accountId);
       st.smart.update(utilizations(snapshot));
       st.backoff = recordSuccess(st.backoff);
       st.nextDueMs = nowMs + st.smart.intervalMs(baseMs);
