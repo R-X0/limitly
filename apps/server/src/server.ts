@@ -871,7 +871,10 @@ app.post("/api/track/event", async (req, res) => {
       accountId: null,
       utmSource: null,
     });
-  } catch { /* never break */ }
+  } catch (err) {
+    console.error("[track-event] failed:", String(err));
+    return res.status(500).json({ error: String(err) });
+  }
   res.status(204).end();
 });
 
