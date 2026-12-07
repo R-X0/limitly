@@ -202,7 +202,7 @@ app.use(async (req, res, next) => {
       path: req.path,
       referrer: req.headers.referer ?? null,
       userAgent: req.headers["user-agent"] ?? null,
-      sessionId: sid,
+      sessionId: sid ?? null,
       accountId: accountId && (await store.getAccount(accountId)) ? accountId : null,
       utmSource: utm,
     });
@@ -855,6 +855,24 @@ app.post("/api/admin/accounts/:id/mint", async (req, res) => {
   } catch (err) {
     res.status(502).json({ error: `refresh failed: ${String(err)}` });
   }
+});
+
+// Funnel event logging (connect clicks, oauth completions...) — writes to analytics_events as path "event:<name>"
+app.post("/api/track/event", async (req, res) => {
+  try {
+    const name = typeof req.body?.name === "string" ? req.body.name.slice(0, 50) : null;
+    if (!name || !/^[a-z_]+$/.test(name)) return res.status(400).json({ error: "bad event" });
+    let sid = (req as any).analyticsSessionId as string | undefined;
+    await store.recordAnalyticsEvent({
+      path: `event:${name}`,
+      referrer: req.headers.referer ?? null,
+      userAgent: req.headers["user-agent"] ?? null,
+      sessionId: sid ?? null,
+      accountId: null,
+      utmSource: null,
+    });
+  } catch { /* never break */ }
+  res.status(204).end();
 });
 
 app.get("/api/analytics", async (req, res) => {

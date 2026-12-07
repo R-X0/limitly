@@ -55,6 +55,7 @@ export function ConnectClaude({
   const start = async () => {
     setError(null);
     try {
+      (window as any).__funnel?.("connect_click");
       const res = await fetch("/auth/connect?format=json");
       if (!res.ok) throw new Error(`connect failed (${res.status})`);
       const data = (await res.json()) as { authorize_url: string; state: string };
@@ -77,6 +78,7 @@ export function ConnectClaude({
         body: JSON.stringify({ code: code.trim(), state }),
       });
       if (!res.ok) throw new Error((await res.text()) || `failed (${res.status})`);
+      (window as any).__funnel?.("oauth_complete");
       onConnected();
     } catch (err) {
       setError(String(err instanceof Error ? err.message : err));

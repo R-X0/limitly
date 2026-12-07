@@ -1077,6 +1077,21 @@
   </head>
   <body>
     <div id="root"></div>
+    <!-- Reddit Ads pixel -->
+    <script>
+    !function(w,d){if(!w.rdt){var p=w.rdt=function(){p.sendEvent?p.sendEvent.apply(p,arguments):p.callQueue.push(arguments)};p.callQueue=[];var t=d.createElement("script");t.src="https://www.redditstatic.com/ads/pixel.js",t.async=!0;var s=d.getElementsByTagName("script")[0];s.parentNode.insertBefore(t,s)}}(window,document);
+    rdt('init', 'a2_k4aq59hhh7wq');
+    rdt('track', 'PageView');
+    </script>
+    <!-- funnel event bridge: forwards to our own analytics too -->
+    <script>
+    window.__funnel = function (name, extra) {
+      try { rdt('track', name === 'oauth_complete' ? 'SignUp' : name === 'connect_click' ? 'Lead' : 'ViewContent'); } catch (e) {}
+      try {
+        navigator.sendBeacon('/api/track/event', new Blob([JSON.stringify({ name: name, extra: extra || null })], { type: 'application/json' }));
+      } catch (e) {}
+    };
+    </script>
     <script src="/app.js"></script>
   </body>
 </html>

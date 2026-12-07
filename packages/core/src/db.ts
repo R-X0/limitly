@@ -73,7 +73,7 @@ export interface AnalyticsEventInput {
   referrer: string | null;
   userAgent: string | null;
   /** Anonymous per-browser-session id (random, from a session cookie). */
-  sessionId: string;
+  sessionId: string | null;
   /** Signed-in account, or null for anonymous visitors. */
   accountId: string | null;
   utmSource?: string | null;
