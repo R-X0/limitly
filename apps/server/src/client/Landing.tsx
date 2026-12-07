@@ -526,6 +526,35 @@ const TESTIMONIALS: Array<{ name: string; text: string }> = [
   { name: "Priya, data engineer", text: "I used to guess how much I had left and either ration it or burn through it. Now I glance at the meter before starting something and just know." },
 ];
 
+function StickyCta({ onClick }: { onClick: () => void }): React.ReactElement | null {
+  const [show, setShow] = useState(false);
+  const [closed, setClosed] = useState(false);
+  useEffect(() => {
+    const onScroll = () => {
+      const hero = document.querySelector<HTMLElement>(".hero");
+      const threshold = hero ? hero.offsetTop + hero.offsetHeight * 0.75 : 500;
+      setShow(window.scrollY > threshold);
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+  if (closed) return null;
+  return (
+    <div className={`sticky-cta${show ? " show" : ""}`} role="complementary" aria-label="Connect Claude">
+      <span className="sticky-note">
+        <b>Free</b> · no card · <b>10 seconds</b> to your dashboard
+      </span>
+      <button className="btn btn-primary" onClick={onClick}>
+        Connect Claude <IconArrowRight size={16} />
+      </button>
+      <button className="sticky-close" aria-label="Dismiss" onClick={() => setClosed(true)}>
+        <IconX size={15} />
+      </button>
+    </div>
+  );
+}
+
 export function Landing({ onConnected }: { onConnected: () => void }): React.ReactElement {
   return (
     <div className="landing" id="top">
@@ -558,6 +587,12 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
             Limitly shows you everything, live — and pings you before it's gone.
           </p>
           <ConnectClaude onConnected={onConnected} />
+          <div className="hero-trust">
+            <span><IconCheck size={14} className="cmp-yes" /> Official Anthropic OAuth</span>
+            <span><IconEyeOff size={14} /> Read-only usage</span>
+            <span><IconGauge size={14} /> Encrypted at rest</span>
+            <span><IconCard size={14} /> No credit card</span>
+          </div>
           <UserCounter />
           <ul className="hero-get">
             <li><IconCheck size={16} /> <strong>Every limit, live</strong> — 5-hour + weekly, one glance</li>
@@ -784,40 +819,6 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
 
       <section className="section" id="trust">
         <div className="container">
-          <div className="section-head">
-            <span className="kicker">Trusted &amp; secure</span>
-            <h2>One click. No card. Your account stays yours.</h2>
-          </div>
-          <div className="trust-grid">
-            <div className="trust-card">
-              <IconCheck size={20} className="cmp-yes" />
-              <div>
-                <strong>Official Anthropic OAuth</strong>
-                <p>The same login flow as Claude Code. Disconnect anytime from your Claude settings.</p>
-              </div>
-            </div>
-            <div className="trust-card">
-              <IconEyeOff size={20} />
-              <div>
-                <strong>Read-only usage access</strong>
-                <p>We read your limits and usage percentages. Never your conversations.</p>
-              </div>
-            </div>
-            <div className="trust-card">
-              <IconGauge size={20} />
-              <div>
-                <strong>Encrypted token storage</strong>
-                <p>Access keys are encrypted at rest and rotated automatically.</p>
-              </div>
-            </div>
-            <div className="trust-card">
-              <IconCard size={20} />
-              <div>
-                <strong>Free, no trial clock</strong>
-                <p>No credit card, no upsell wall. Connect and see your numbers in one click.</p>
-              </div>
-            </div>
-          </div>
           <figure className="demo-fig">
             <img
               className="demo-gif"
@@ -895,6 +896,14 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
           <span className="footer-meta">Built with Claude · Not affiliated with Anthropic</span>
         </div>
       </footer>
+      <StickyCta
+        onClick={() => {
+          document.getElementById("top")?.scrollIntoView({ behavior: "smooth" });
+          setTimeout(() => {
+            document.querySelector<HTMLButtonElement>(".hero .btn-primary")?.click();
+          }, 650);
+        }}
+      />
     </div>
   );
 }
