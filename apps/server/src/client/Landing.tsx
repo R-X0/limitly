@@ -550,24 +550,50 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
             <span className="eyebrow-tag">Free</span> Stop leaving capacity on the table
             <IconArrowRight size={14} />
           </a>
-          <h1>Know exactly where your Claude quota goes</h1>
+          <h1>
+            See exactly where your Claude quota goes — <span className="hl">in 10 seconds</span>
+          </h1>
           <p className="hero-sub">
-            Connect once and see, in one dashboard: how much of your 5-hour window is left, when it resets, how close
-            you are to your weekly cap, which models are burning it, and what you're on pace to lose by tonight.
-            Nudges fire before capacity expires — users recover up to 30% more usable Claude from the plan they
-            already pay for.
+            Your limits reset every 5 hours whether you watch them or not. Most people lose 30% of what they pay for.
+            Limitly shows you everything, live — and pings you before it's gone.
           </p>
           <ConnectClaude onConnected={onConnected} />
           <UserCounter />
           <ul className="hero-get">
-            <li><IconCheck size={16} /> Live 5-hour + weekly meters, to-the-second resets</li>
-            <li><IconCheck size={16} /> Per-model burn (Opus / Sonnet / Haiku) + drain detection</li>
-            <li><IconCheck size={16} /> Use-it-or-lose-it + reset alerts before you hit the wall</li>
-            <li><IconCheck size={16} /> Free, one click, no card — your account stays yours</li>
+            <li><IconCheck size={16} /> <strong>Every limit, live</strong> — 5-hour + weekly, one glance</li>
+            <li><IconCheck size={16} /> <strong>Drain detector</strong> — see what's really eating it</li>
+            <li><IconCheck size={16} /> <strong>Nudged before you lose it</strong> — alerts at 75% &amp; 90%</li>
+            <li><IconCheck size={16} /> <strong>Free forever</strong> — one click, no card, no signup</li>
           </ul>
           <div className="hero-mock-wrap">
             <div className="hero-glow" aria-hidden="true" />
             <HeroMock />
+          </div>
+        </div>
+      </section>
+
+      <section className="section easy" id="easy">
+        <div className="container">
+          <div className="section-head">
+            <span className="kicker">Stupid simple</span>
+            <h2>One click. Ten seconds. Done forever.</h2>
+          </div>
+          <div className="easy-grid">
+            <div className="easy-step">
+              <span className="easy-n">1</span>
+              <div className="easy-visual">Click &ldquo;Connect Claude&rdquo;</div>
+              <p>One button. Opens Claude&rsquo;s own login — the same one as <code>claude /login</code>.</p>
+            </div>
+            <div className="easy-step">
+              <span className="easy-n">2</span>
+              <div className="easy-visual">Approve once</div>
+              <p>One click on the authorization page. No code to paste if your browser remembers you.</p>
+            </div>
+            <div className="easy-step">
+              <span className="easy-n">3</span>
+              <div className="easy-visual">Your dashboard fills itself</div>
+              <p>Live in seconds — meters, countdowns, drain history, alerts. It updates itself from then on.</p>
+            </div>
           </div>
         </div>
       </section>
@@ -792,6 +818,15 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
               </div>
             </div>
           </div>
+          <figure className="demo-fig">
+            <img
+              className="demo-gif"
+              src="/demo.gif"
+              alt="Demo: the Limitly dashboard populating itself live after connecting — meters filling to 73%, weekly to 41%, alerts appearing"
+              loading="lazy"
+            />
+            <figcaption>Live capture: connect once — your dashboard fills itself in seconds and keeps updating. No refresh, nothing to configure.</figcaption>
+          </figure>
           <img
             className="landing-shot"
             src="/dashboard.png"
