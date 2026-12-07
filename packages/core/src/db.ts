@@ -740,7 +740,8 @@ export class Store {
     const funnelRows = (
       await this.q<{ key: string; count: string }>(
         `SELECT path AS key, COUNT(DISTINCT session_id) AS count FROM analytics_events
-         WHERE ts >= $1 AND path LIKE 'event:%' GROUP BY path ORDER BY count DESC`
+         WHERE ts >= $1 AND path LIKE 'event:%' GROUP BY path ORDER BY count DESC`,
+        [sinceIso]
       )
     ).map((r) => ({ key: r.key.replace("event:", ""), count: Number(r.count) }));
     const refRows = await this.q<{ referrer: string | null; utm_source: string | null }>(
