@@ -90,6 +90,7 @@ export interface AnalyticsSummary {
   authenticatedVisits: number;
   topReferrers: Array<{ key: string; count: number }>;
   topPaths: Array<{ key: string; count: number }>;
+  funnel: Array<{ key: string; count: number }>;
   daily: Array<{ date: string; visits: number; sessions: number }>;
 }
 
