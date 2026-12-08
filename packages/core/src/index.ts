@@ -13,3 +13,4 @@ export * from "./alerts";
 export * from "./analytics";
 export * from "./forecast";
 export * from "./drain";
+export * from "./password";

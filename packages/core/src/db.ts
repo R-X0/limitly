@@ -11,7 +11,7 @@
  * stay valid).
  */
 import { Pool, type PoolClient } from "pg";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { refreshTokens } from "./oauth";
 import type { OAuthTokens, RawUsage, UsageSnapshot } from "./types";
 import { parseUsage } from "./usage";
@@ -39,7 +39,22 @@ export interface Account {
   source: AccountSource;
   /** Write-only key the local agent uses to push usage (local accounts only). */
   ingest_key: string | null;
+  /** Email of the Limitly user this account belongs to (null for accounts connected before sign-in existed). */
+  user_email: string | null;
 }
+
+/** A Limitly sign-in (email + password). */
+export interface UserRow {
+  id: string;
+  email: string;
+  password_hash: string;
+  created_at: string;
+}
+
+/** Login sessions last 30 days. */
+export const USER_SESSION_TTL_MS = 30 * 86_400_000;
+
+const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
 
 export type AccountSource = "oauth" | "local";
 
@@ -235,6 +250,21 @@ export class Store {
         UNIQUE (account_id, kind, scope, detected_at)
       );
       CREATE INDEX IF NOT EXISTS idx_drain_account_time ON drain_events (account_id, detected_at);
+      CREATE TABLE IF NOT EXISTS users (
+        id UUID PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id);
+      ALTER TABLE accounts ADD COLUMN IF NOT EXISTS user_email TEXT;
+      CREATE INDEX IF NOT EXISTS idx_accounts_user_email ON accounts (user_email) WHERE user_email IS NOT NULL;
     `);
     await this.migratePlaintextTokens();
   }
@@ -877,5 +907,65 @@ export class Store {
 
   async markWindowFired(accountId: string, date: string): Promise<void> {
     await this.q("UPDATE accounts SET window_fired_for = $1 WHERE id = $2", [date, accountId]);
+  }
+
+  // ---- users and login sessions ----
+
+  /** Creates a user; returns null when the email is already taken. `email` must already be normalized. */
+  async createUser(email: string, passwordHash: string): Promise<UserRow | null> {
+    const rows = await this.q<UserRow>(
+      `INSERT INTO users (id, email, password_hash, created_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (email) DO NOTHING RETURNING id::text AS id, email, password_hash, created_at`,
+      [randomUUID(), email, passwordHash, new Date().toISOString()]
+    );
+    return rows[0] ?? null;
+  }
+
+  async getUserByEmail(email: string): Promise<UserRow | null> {
+    return (
+      (await this.q<UserRow>("SELECT id::text AS id, email, password_hash, created_at FROM users WHERE email = $1", [email]))[0] ?? null
+    );
+  }
+
+  /** Starts a login session and returns its secret token (only a SHA-256 of it is stored). */
+  async createUserSession(userId: string, ttlMs = USER_SESSION_TTL_MS): Promise<string> {
+    const token = randomBytes(32).toString("base64url");
+    const now = new Date();
+    await this.q("DELETE FROM user_sessions WHERE expires_at < $1", [now.toISOString()]);
+    await this.q("INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)", [
+      sha256(token),
+      userId,
+      now.toISOString(),
+      new Date(now.getTime() + ttlMs).toISOString(),
+    ]);
+    return token;
+  }
+
+  /** The user behind a live session token, or null when unknown or expired. */
+  async getUserBySessionToken(token: string): Promise<Omit<UserRow, "password_hash"> | null> {
+    if (!token) return null;
+    const rows = await this.q<Omit<UserRow, "password_hash">>(
+      `SELECT u.id::text AS id, u.email, u.created_at FROM user_sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = $1 AND s.expires_at > $2`,
+      [sha256(token), new Date().toISOString()]
+    );
+    return rows[0] ?? null;
+  }
+
+  async deleteUserSession(token: string): Promise<void> {
+    if (!token) return;
+    await this.q("DELETE FROM user_sessions WHERE token_hash = $1", [sha256(token)]);
+  }
+
+  /** Records `email` as the owner of these accounts, but only where no owner is set yet. */
+  async claimAccountsForUser(email: string, accountIds: string[]): Promise<void> {
+    if (accountIds.length === 0) return;
+    await this.q("UPDATE accounts SET user_email = $1 WHERE id = ANY($2::text[]) AND user_email IS NULL", [email, accountIds]);
+  }
+
+  /** Account ids owned by this user, oldest first. */
+  async listAccountIdsForUser(email: string): Promise<string[]> {
+    const rows = await this.q<{ id: string }>("SELECT id FROM accounts WHERE user_email = $1 ORDER BY created_at", [email]);
+    return rows.map((r) => r.id);
   }
 }

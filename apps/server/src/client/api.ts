@@ -168,8 +168,28 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
   } catch {
     data = { error: text };
   }
+  if (res.status === 401 && data?.code === "auth_required" && location.pathname !== "/login") {
+    // The login expired or was revoked: back to the sign-in page.
+    location.assign("/login");
+  }
   if (!res.ok) throw new ApiError(res.status, data?.error ?? `HTTP ${res.status}`, data?.errors ?? []);
   return data as T;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+}
+
+/** The signed-in Limitly user, or null when logged out. */
+async function authMe(): Promise<AuthUser | null> {
+  try {
+    const res = await fetch("/api/auth/me", { cache: "no-store" });
+    if (!res.ok) return null;
+    return ((await res.json()) as { user: AuthUser }).user;
+  } catch {
+    return null;
+  }
 }
 
 export interface PingSettings {
@@ -209,6 +229,12 @@ export interface DrainEvent {
 }
 
 export const api = {
+  authMe,
+  signup: (email: string, password: string) =>
+    request<{ ok: boolean; user: AuthUser }>("POST", "/api/auth/signup", { email, password }),
+  login: (email: string, password: string) =>
+    request<{ ok: boolean; user: AuthUser }>("POST", "/api/auth/login", { email, password }),
+  logout: () => request<{ ok: boolean }>("POST", "/api/auth/logout"),
   drain: () => request<{ accountId: string; events: DrainEvent[] }>("GET", "/api/drain"),
   dashboard: () => request<DashboardData>("GET", "/api/dashboard"),
   savePings: (settings: PingSettings) => request<PingSettings>("PUT", "/api/dashboard/pings", settings),

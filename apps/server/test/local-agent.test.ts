@@ -10,7 +10,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { startPostgres, stopPostgres, newDatabaseUrl } from "./testdb.js";
+import { startPostgres, stopPostgres, newDatabaseUrl, userCookie } from "./testdb.js";
 
 let base = "";
 let server: Server;
@@ -18,10 +18,14 @@ let mod: typeof import("../src/server.js");
 const AGENT = path.join(__dirname, "..", "..", "public", "limitly-agent.mjs");
 const inHours = (h: number) => Math.round(Date.now() / 1000 + h * 3600);
 
+/** Signed-in Limitly user: the dashboard API sits behind the login. */
+let USER = "";
+
 async function createLocal() {
-  const r = await fetch(`${base}/api/local/accounts`, { method: "POST" });
+  const r = await fetch(`${base}/api/local/accounts`, { method: "POST", headers: { cookie: USER } });
   assert.equal(r.status, 201);
-  const cookie = (r.headers.getSetCookie?.() ?? [r.headers.get("set-cookie") ?? ""]).map((c) => c.split(";")[0]).join("; ");
+  const set = (r.headers.getSetCookie?.() ?? [r.headers.get("set-cookie") ?? ""]).map((c) => c.split(";")[0]);
+  const cookie = [USER, ...set].join("; ");
   return { body: (await r.json()) as { ingest_key: string; setup_command: string; account_id: string }, cookie };
 }
 const ingest = (key: string, body: unknown) =>
@@ -37,6 +41,7 @@ before(async () => {
   process.env.SESSION_SECRET = "s";
   process.env.TOKEN_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
   mod = await import("../src/server.js");
+  USER = await userCookie(mod.store);
   server = mod.app.listen(0);
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });

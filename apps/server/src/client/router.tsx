@@ -2,12 +2,12 @@ import React, { useEffect, useState } from "react";
 
 /* ---------- tiny router (pathname + pushState) ---------- */
 
-export type Route = "/" | "/autopilot" | "/history" | "/alerts" | "/settings";
-const ROUTES: Route[] = ["/", "/autopilot", "/history", "/alerts", "/settings"];
+export type Route = "/" | "/dashboard" | "/autopilot" | "/history" | "/alerts" | "/settings" | "/login" | "/signup";
+const ROUTES: Route[] = ["/", "/dashboard", "/autopilot", "/history", "/alerts", "/settings", "/login", "/signup"];
 const currentRoute = (): Route => (ROUTES as string[]).includes(location.pathname) ? (location.pathname as Route) : "/";
 
-export function navigate(to: Route) {
-  if (location.pathname !== to) history.pushState(null, "", to);
+export function navigate(to: Route, opts: { replace?: boolean } = {}) {
+  if (location.pathname !== to) history[opts.replace ? "replaceState" : "pushState"](null, "", to);
   window.dispatchEvent(new Event("limitly:navigate"));
   window.scrollTo({ top: 0 });
 }

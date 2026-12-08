@@ -26,8 +26,9 @@ import {
   useNow,
 } from "./ui.js";
 import { api, browserTimezone } from "./api.js";
-import type { DashboardData, Me, WindowStat } from "./api.js";
-import { Link, useRoute } from "./router.js";
+import type { AuthUser, DashboardData, Me, WindowStat } from "./api.js";
+import { Link, navigate, useRoute } from "./router.js";
+import { AuthPage } from "./Auth.js";
 import type { Route } from "./router.js";
 import { AutopilotPage } from "./Autopilot.js";
 import { HistoryPage } from "./History.js";
@@ -47,9 +48,53 @@ function ResetCountdown({ stat, fetchedAt }: { stat: WindowStat; fetchedAt: stri
   return <b className="tabular">{fmtDuration(ms)}</b>;
 }
 
+function Boot() {
+  return (
+    <div className="boot">
+      <Logo size={28} />
+      <span className="boot-bar" />
+    </div>
+  );
+}
+
+/**
+ * Top level: the landing page at / is public; /signup and /login are the
+ * sign-in screens; everything else is the signed-in dashboard.
+ */
 export function App(): React.ReactElement {
-  const [me, setMe] = useState<Me | null>(null);
   const route = useRoute();
+  const [user, setUser] = useState<AuthUser | null | undefined>(undefined);
+
+  useEffect(() => {
+    api.authMe().then(setUser);
+  }, []);
+
+  const isAuthPage = route === "/login" || route === "/signup";
+  const redirect: string | null =
+    user === undefined ? null : user ? (route === "/" || isAuthPage ? "/dashboard" : null) : route === "/" || isAuthPage ? null : "/login";
+  useEffect(() => {
+    if (redirect) navigate(redirect as "/dashboard" | "/login", { replace: true });
+  }, [redirect]);
+
+  if (user === undefined || redirect) return <Boot />;
+  if (route === "/") return <Landing />;
+  if (isAuthPage) {
+    return (
+      <AuthPage
+        key={route}
+        mode={route === "/signup" ? "signup" : "login"}
+        onAuthed={(u) => {
+          setUser(u);
+          navigate("/dashboard", { replace: true });
+        }}
+      />
+    );
+  }
+  return <Dashboard user={user!} route={route} />;
+}
+
+function Dashboard({ user, route }: { user: AuthUser; route: Route }): React.ReactElement {
+  const [me, setMe] = useState<Me | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -94,28 +139,46 @@ export function App(): React.ReactElement {
     }
   }, [me, load]);
 
-  if (me === null) {
-    return (
-      <div className="boot">
-        <Logo size={28} />
-        <span className="boot-bar" />
-      </div>
-    );
-  }
+  if (me === null) return <Boot />;
 
   if (!me.connected) {
-    // Root route for anonymous visitors: marketing landing page. Connecting
-    // from it swaps straight into the dashboard (no page navigation).
-    return <Landing onConnected={load} />;
+    // Step two after sign-up: connect a Claude account before anything else.
+    return (
+      <div className="dash">
+        <Toaster />
+        <header className="dash-header">
+          <div className="dash-header-inner" style={{ justifyContent: "space-between" }}>
+            <span className="brand">
+              <Logo /> Limitly
+            </span>
+            <div className="dash-actions">
+              <span className="muted small dash-user-email" title={user.email}>{user.email}</span>
+              <LogoutButton className="btn btn-ghost" />
+            </div>
+          </div>
+        </header>
+        <main className="dash-main">
+          <section className="connect-step">
+            <span className="step-tag">Step 2 of 2</span>
+            <h1>Connect your Claude account</h1>
+            <p className="muted">
+              Limitly reads your 5-hour and weekly usage through Claude's official sign-in. Read-only, encrypted at rest,
+              and you can disconnect any time.
+            </p>
+            <ConnectClaude onConnected={load} />
+          </section>
+        </main>
+      </div>
+    );
   }
 
   const tz = me.timezone ?? browserTimezone();
   return (
     <div className="dash">
       <Toaster />
-      <AppHeader me={me} route={route} onAccountsChanged={load} />
+      <AppHeader me={me} user={user} route={route} onAccountsChanged={load} />
       <main className="dash-main">
-        {route === "/" && <Overview key={me.accountId} me={me} tz={tz} reload={load} />}
+        {route === "/dashboard" && <Overview key={me.accountId} me={me} tz={tz} reload={load} />}
         {route === "/autopilot" && <AutopilotPage onChange={load} />}
         {route === "/history" && <HistoryPage tz={tz} />}
         {route === "/alerts" && <AlertsPage tz={tz} onRead={load} />}
@@ -128,13 +191,39 @@ export function App(): React.ReactElement {
 /* ---------- header: nav, unread badge, account switcher ---------- */
 
 const NAV: Array<{ to: Route; label: string }> = [
-  { to: "/", label: "Overview" },
+  { to: "/dashboard", label: "Overview" },
   { to: "/autopilot", label: "Autopilot" },
   { to: "/history", label: "History" },
   { to: "/settings", label: "Settings" },
 ];
 
-function AppHeader({ me, route, onAccountsChanged }: { me: Me; route: Route; onAccountsChanged: () => void }) {
+/** Ends the Limitly login (and this browser's account cookies), then returns to the landing page. */
+function LogoutButton({ className, children }: { className: string; children?: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      className={className}
+      onClick={async () => {
+        await api.logout().catch(() => undefined);
+        location.assign("/");
+      }}
+    >
+      {children ?? "Log out"}
+    </button>
+  );
+}
+
+function AppHeader({
+  me,
+  user,
+  route,
+  onAccountsChanged,
+}: {
+  me: Me;
+  user: AuthUser;
+  route: Route;
+  onAccountsChanged: () => void;
+}) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [accounts, setAccounts] = useState<Array<{ id: string; display_name: string | null; current: boolean }>>([]);
   const [adding, setAdding] = useState(false);
@@ -157,7 +246,7 @@ function AppHeader({ me, route, onAccountsChanged }: { me: Me; route: Route; onA
   return (
     <header className="dash-header">
       <div className="dash-header-inner">
-        <Link to="/" className="brand">
+        <Link to="/dashboard" className="brand">
           <Logo /> Limitly
         </Link>
         <nav className="dash-tabs" aria-label="Sections">
@@ -220,9 +309,12 @@ function AppHeader({ me, route, onAccountsChanged }: { me: Me; route: Route; onA
                   </button>
                 )}
                 <div className="menu-sep" />
-                <a role="menuitem" className="menu-item" href="/auth/logout">
+                <div className="menu-label menu-user" title={user.email}>
+                  {user.email}
+                </div>
+                <LogoutButton className="menu-item">
                   <IconLogOut size={15} /> Log out
-                </a>
+                </LogoutButton>
               </div>
             )}
           </div>

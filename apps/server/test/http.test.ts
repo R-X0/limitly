@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { startPostgres, stopPostgres, newDatabaseUrl } from "./testdb.js";
+import { startPostgres, stopPostgres, newDatabaseUrl, userCookie } from "./testdb.js";
 
 const SECRET = "test-secret";
 let base = "";
@@ -16,9 +16,11 @@ let server: Server;
 let mod: typeof import("../src/server.js");
 let alice: { id: string; api_key: string };
 let bob: { id: string; api_key: string };
+/** Signed-in Limitly user: the dashboard API sits behind the login. */
+let USER = "";
 
 const sign = (v: string, prefix = "") => `${v}.${createHmac("sha256", SECRET).update(prefix + v).digest("hex")}`;
-const session = (id: string) => `cu_session=${sign(id)}`;
+const session = (id: string) => `cu_session=${sign(id)}; ${USER}`;
 const list = (ids: string[]) => `cu_accounts=${sign(ids.join(","), "list:")}`;
 
 before(async () => {
@@ -30,6 +32,7 @@ before(async () => {
   const t = { access_token: "AT", refresh_token: "RT", expires_in: 3600 };
   alice = await mod.store.createAccount(t, "alice@x.io", null);
   bob = await mod.store.createAccount(t, "bob@x.io", null);
+  USER = await userCookie(mod.store);
   server = mod.app.listen(0);
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -99,7 +102,7 @@ test("OAuth callback: query params are ignored and the state must match this bro
 
 test("malformed cookies never cause a 500", async () => {
   for (const c of ["cu_accounts=%E0%A4%A", "cu_session=é.é", "cu_accounts=é,é.é"]) {
-    const r = await fetch(`${base}/api/accounts`, { headers: { cookie: c } });
+    const r = await fetch(`${base}/api/accounts`, { headers: { cookie: `${c}; ${USER}` } });
     assert.equal(r.status, 200, c);
   }
 });

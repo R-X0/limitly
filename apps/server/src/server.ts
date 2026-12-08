@@ -18,6 +18,13 @@
  *   ANALYTICS_TOKEN     secret that unlocks /analytics and /api/analytics (header x-analytics-token)
  *   ANALYTICS_ADMIN_IDS comma-separated account ids whose browser session may view analytics
  *   ANALYTICS_RETENTION_DAYS page-view retention (default 90)
+ *   SESSION_SECRET      signs the per-browser Claude-account cookies
+ *
+ * Sign-in: users sign up with email + password (/api/auth/*). The login is a
+ * random token in the HttpOnly `lm_user` cookie, stored hashed in user_sessions
+ * (30 days). The dashboard pages and the dashboard API require it; the public
+ * landing page, OAuth connect flow, CLI/statusline, local-agent ingest and
+ * owner-token endpoints do not.
  */
 import express from "express";
 import path from "node:path";
@@ -45,10 +52,16 @@ import {
   headroomPercent,
   rawFromRateLimits,
   RateLimitsValidationError,
+  hashPassword,
+  verifyPassword,
+  normalizeEmail,
+  MIN_PASSWORD_LENGTH,
+  MAX_PASSWORD_LENGTH,
+  USER_SESSION_TTL_MS,
 } from "@claude-usage/core";
 import { forecastQuota } from "@claude-usage/core";
 import { provisionAccount, listProvisioned } from "@claude-usage/core";
-import type { RawUsage, Settings, UsageSnapshot } from "@claude-usage/core";
+import type { Account, RawUsage, Settings, UsageSnapshot } from "@claude-usage/core";
 import { startSchedulers } from "./scheduler.js";
 import { deliverAlerts, postWebhook } from "./notify.js";
 import { ANALYTICS_PAGE } from "./analyticsPage.js";
@@ -124,6 +137,11 @@ function verifyList(cookie: string | undefined): string[] {
 }
 const SECURE = BASE_URL.startsWith("https://") ? "; Secure" : "";
 const COOKIE_ATTRS = `HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax${SECURE}`;
+/** Login cookie: Secure on https deployments and always in production. */
+const USER_COOKIE = "lm_user";
+const USER_SECURE = SECURE || process.env.NODE_ENV === "production" ? "; Secure" : "";
+const USER_COOKIE_ATTRS = `HttpOnly; Path=/; Max-Age=${Math.floor(USER_SESSION_TTL_MS / 1000)}; SameSite=Lax${USER_SECURE}`;
+const CLEAR_ACCOUNT_COOKIES = ["cu_session=; Path=/; Max-Age=0", `${ACCOUNTS_COOKIE}=; Path=/; Max-Age=0`];
 function sessionCookies(accountId: string, knownIds: string[]): string[] {
   const ids = [...new Set([...knownIds, accountId])].slice(-10);
   return [`cu_session=${sign(accountId)}; ${COOKIE_ATTRS}`, `${ACCOUNTS_COOKIE}=${signList(ids)}; ${COOKIE_ATTRS}`];
@@ -159,6 +177,7 @@ app.use((req, _res, next) => {
     const value = v.join("=");
     if (k === "cu_session") (req as any).sessionAccountId = verify(value);
     if (k === OAUTH_COOKIE) (req as any).oauthState = value;
+    if (k === USER_COOKIE && /^[A-Za-z0-9_-]{20,100}$/.test(value)) (req as any).userToken = value;
     if (k === ANALYTICS_COOKIE && /^[a-f0-9]{32}$/.test(value)) (req as any).analyticsSessionId = value;
     if (k === ACCOUNTS_COOKIE) {
       let decoded = value;
@@ -219,6 +238,142 @@ app.use(async (req, res, next) => {
 });
 
 app.use(express.static(path.join(__dirname, "..", "..", "public")));
+
+// ---- sign-in (email + password) ----
+interface SignedInUser {
+  id: string;
+  email: string;
+}
+const userOf = (req: express.Request): SignedInUser | null => (req as any).user ?? null;
+
+app.use(async (req, _res, next) => {
+  (req as any).user = null;
+  const token = (req as any).userToken as string | undefined;
+  if (!token) return next();
+  try {
+    (req as any).user = await store.getUserBySessionToken(token);
+  } catch (err) {
+    console.error("[auth] session lookup failed:", String(err));
+  }
+  next();
+});
+
+/**
+ * /api endpoints that work without a signed-in user: health, the auth routes
+ * themselves, funnel tracking, owner-token endpoints (they check their own
+ * token), the CLI statusline, local-agent ingest and account creation, and
+ * /api/me when called with the read-only CLI key.
+ */
+function isPublicApi(req: express.Request): boolean {
+  const p = req.path;
+  if (["/api/health", "/api/analytics", "/api/statusline", "/api/ingest", "/api/provisioned", "/api/local/accounts"].includes(p)) {
+    return true;
+  }
+  if (p.startsWith("/api/auth/") || p.startsWith("/api/track/") || p.startsWith("/api/admin/")) return true;
+  if (p === "/api/me" && (req.headers["x-api-key"] || req.query.key)) return true;
+  return false;
+}
+
+app.use((req, res, next) => {
+  if (!req.path.startsWith("/api/") || isPublicApi(req) || userOf(req)) return next();
+  res.status(401).json({ error: "login required", code: "auth_required" });
+});
+
+/** Dashboard pages need a login; the sign-in pages bounce a signed-in user to the dashboard. */
+const APP_PAGES = ["/dashboard", "/autopilot", "/history", "/alerts", "/settings"];
+app.get(APP_PAGES, (req, res, next) => (userOf(req) ? next() : res.redirect(302, "/login")));
+app.get(["/login", "/signup"], (req, res, next) => (userOf(req) ? res.redirect(302, "/dashboard") : next()));
+
+/**
+ * After signup/login: claim this browser's unowned Claude accounts for the
+ * user, then point the account cookies at the user's own accounts only (so a
+ * shared browser never shows the previous person's accounts).
+ */
+async function startUserSession(req: express.Request, res: express.Response, user: SignedInUser) {
+  const sessionId = (req as any).sessionAccountId as string | null | undefined;
+  const browserIds = [...new Set([...(((req as any).knownAccountIds as string[]) ?? []), ...(sessionId ? [sessionId] : [])])];
+  await store.claimAccountsForUser(user.email, browserIds);
+  const owned = await store.listAccountIdsForUser(user.email);
+  const token = await store.createUserSession(user.id);
+  const current = sessionId && owned.includes(sessionId) ? sessionId : owned[owned.length - 1];
+  res.setHeader("set-cookie", [
+    `${USER_COOKIE}=${token}; ${USER_COOKIE_ATTRS}`,
+    ...(current ? sessionCookies(current, owned.filter((id) => id !== current).slice(-9)) : CLEAR_ACCOUNT_COOKIES),
+  ]);
+}
+
+function readCredentials(req: express.Request, res: express.Response): { email: string; password: string } | null {
+  const email = normalizeEmail(req.body?.email);
+  const password = req.body?.password;
+  if (!email) {
+    res.status(400).json({ error: "Enter a valid email address." });
+    return null;
+  }
+  if (typeof password !== "string" || password.length < MIN_PASSWORD_LENGTH) {
+    res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
+    return null;
+  }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    res.status(400).json({ error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters.` });
+    return null;
+  }
+  return { email, password };
+}
+
+app.post("/api/auth/signup", async (req, res) => {
+  if (rateLimited(`signup:${req.ip}`, 10, 3_600_000)) {
+    return res.status(429).json({ error: "Too many sign-ups from this network. Try again later." });
+  }
+  const creds = readCredentials(req, res);
+  if (!creds) return;
+  const user = await store.createUser(creds.email, await hashPassword(creds.password));
+  if (!user) return res.status(409).json({ error: "An account with this email already exists. Log in instead." });
+  await startUserSession(req, res, user);
+  res.status(201).json({ ok: true, user: { id: user.id, email: user.email } });
+});
+
+// A real hash to verify against when the email is unknown, so timing does not reveal which emails exist.
+const DUMMY_HASH = hashPassword(randomBytes(16).toString("hex"));
+app.post("/api/auth/login", async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (rateLimited(`login:${req.ip}`, 30, 15 * 60_000) || (email && rateLimited(`login:${email}`, 10, 15 * 60_000))) {
+    return res.status(429).json({ error: "Too many attempts. Wait a few minutes and try again." });
+  }
+  if (!email || !password || password.length > MAX_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: "Enter your email and password." });
+  }
+  const user = await store.getUserByEmail(email);
+  const ok = await verifyPassword(password, user?.password_hash ?? (await DUMMY_HASH));
+  if (!user || !ok) return res.status(401).json({ error: "Wrong email or password." });
+  await startUserSession(req, res, user);
+  res.json({ ok: true, user: { id: user.id, email: user.email } });
+});
+
+async function endUserSession(req: express.Request, res: express.Response) {
+  const token = (req as any).userToken as string | undefined;
+  if (token) await store.deleteUserSession(token);
+  res.setHeader("set-cookie", [`${USER_COOKIE}=; Path=/; Max-Age=0`, ...CLEAR_ACCOUNT_COOKIES]);
+}
+
+app.post("/api/auth/logout", async (req, res) => {
+  await endUserSession(req, res);
+  res.json({ ok: true });
+});
+
+app.get("/api/auth/me", (req, res) => {
+  const user = userOf(req);
+  res.setHeader("cache-control", "no-store");
+  if (!user) return res.status(401).json({ error: "not logged in" });
+  res.json({ user: { id: user.id, email: user.email } });
+});
+
+/** An account row is usable by the signed-in user when it is theirs or not owned by anyone yet. */
+function ownedByUser(req: express.Request, account: Account | null): boolean {
+  if (!account) return false;
+  const user = userOf(req);
+  return !user || !account.user_email || account.user_email === user.email;
+}
 
 // ---- OAuth (Claude platform code flow) ----
 // /auth/connect opens Claude's authorize page in a new tab and shows a form
@@ -283,6 +438,8 @@ app.post("/auth/callback", async (req, res) => {
       redirect_uri: flow.redirect_uri,
     });
     const account = await store.createAccount(tokens, null, null);
+    const user = userOf(req);
+    if (user) await store.claimAccountsForUser(user.email, [account.id]);
     provisionAccount(store, account.id);
     res.setHeader("set-cookie", sessionCookies(account.id, (req as any).knownAccountIds ?? []));
     if (req.query.format === "json") {
@@ -305,8 +462,8 @@ app.post("/auth/callback", async (req, res) => {
 // Legacy GET callback kept for any old links: show the paste-code form again.
 app.get("/auth/callback", (_req, res) => res.redirect(302, "/auth/connect"));
 
-app.get("/auth/logout", (req, res) => {
-  res.setHeader("set-cookie", ["cu_session=; Path=/; Max-Age=0", `${ACCOUNTS_COOKIE}=; Path=/; Max-Age=0`]);
+app.get("/auth/logout", async (req, res) => {
+  await endUserSession(req, res);
   res.redirect("/");
 });
 
@@ -319,7 +476,10 @@ app.get("/auth/logout", (req, res) => {
  */
 async function currentAccount(req: express.Request, allowKey = false) {
   const id = (req as any).sessionAccountId as string | undefined;
-  if (id) return store.getAccount(id);
+  if (id) {
+    const account = await store.getAccount(id);
+    return ownedByUser(req, account) ? account : null;
+  }
   if (!allowKey) return null;
   const key = String(req.headers["x-api-key"] ?? req.query.key ?? "");
   return key ? store.getAccountByKey(key) : null;
@@ -626,6 +786,8 @@ app.post("/api/local/accounts", async (req, res) => {
     return res.status(429).json({ error: "too many accounts created from this network; try again later" });
   }
   const account = await store.createLocalAccount(null);
+  const user = userOf(req);
+  if (user) await store.claimAccountsForUser(user.email, [account.id]);
   res.setHeader("set-cookie", sessionCookies(account.id, (req as any).knownAccountIds ?? []));
   res.status(201).json({ ok: true, account_id: account.id, ...localSetup(account.ingest_key!) });
 });
@@ -680,18 +842,18 @@ app.post("/api/account/rotate-key", async (req, res) => {
 
 app.delete("/api/account", async (req, res) => {
   const id = (req as any).sessionAccountId as string | undefined;
-  if (!id || !(await store.getAccount(id))) return res.status(401).json({ error: "not connected" });
+  if (!id || !ownedByUser(req, await store.getAccount(id))) return res.status(401).json({ error: "not connected" });
   await store.deleteAccount(id);
   accountHealth.delete(id);
   const remaining: string[] = [];
   for (const x of (req as any).knownAccountIds as string[]) {
-    if (x !== id && (await store.getAccount(x))) remaining.push(x);
+    if (x !== id && ownedByUser(req, await store.getAccount(x))) remaining.push(x);
   }
   res.setHeader(
     "set-cookie",
     remaining.length
       ? sessionCookies(remaining[remaining.length - 1], remaining)
-      : ["cu_session=; Path=/; Max-Age=0", `${ACCOUNTS_COOKIE}=; Path=/; Max-Age=0`]
+      : CLEAR_ACCOUNT_COOKIES
   );
   res.json({ ok: true, switched_to: remaining[remaining.length - 1] ?? null });
 });
@@ -701,7 +863,7 @@ app.get("/api/accounts", async (req, res) => {
   const known: string[] = (req as any).knownAccountIds ?? [];
   const ids = id && !known.includes(id) ? [...known, id] : known;
   res.json({
-    accounts: (await store.getAccounts(ids)).map((a) => ({
+    accounts: (await store.getAccounts(ids)).filter((a) => ownedByUser(req, a)).map((a) => ({
       id: a.id,
       display_name: a.display_name,
       connected_at: a.created_at,
@@ -714,7 +876,7 @@ app.post("/api/switch", async (req, res) => {
   const id = String(req.body?.account_id ?? req.query.account_id ?? "");
   const known: string[] = (req as any).knownAccountIds ?? [];
   const account = known.includes(id) ? await store.getAccount(id) : null;
-  if (!account) return res.status(404).json({ error: "unknown account" });
+  if (!account || !ownedByUser(req, account)) return res.status(404).json({ error: "unknown account" });
   res.setHeader("set-cookie", sessionCookies(account.id, known));
   res.json({ ok: true, account_id: account.id });
 });

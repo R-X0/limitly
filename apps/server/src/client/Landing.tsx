@@ -553,7 +553,8 @@ function StickyCta({ onClick }: { onClick: () => void }): React.ReactElement | n
   );
 }
 
-export function Landing({ onConnected }: { onConnected: () => void }): React.ReactElement {
+/** Public marketing page at /. Its "Connect Claude" buttons lead to /signup; connecting is step two after sign-in. */
+export function Landing(): React.ReactElement {
   return (
     <div className="landing" id="top">
       <header className="nav">
@@ -584,7 +585,14 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
             Your limits reset every 5 hours whether you watch them or not. Most people lose 30% of what they pay for.
             Limitly shows you everything, live — and pings you before it's gone.
           </p>
-          <ConnectClaude onConnected={onConnected} />
+          <div className="connect">
+            <div className="cta-row">
+              <a className="btn btn-primary btn-lg" href="/signup" onClick={() => (window as any).__funnel?.("connect_click")}>
+                Connect Claude
+                <IconArrowRight size={18} />
+              </a>
+            </div>
+          </div>
           <div className="hero-trust">
             <span><IconCheck size={14} className="cmp-yes" /> Official Anthropic OAuth</span>
             <span><IconEyeOff size={14} /> Read-only usage</span>
@@ -896,10 +904,8 @@ export function Landing({ onConnected }: { onConnected: () => void }): React.Rea
       </footer>
       <StickyCta
         onClick={() => {
-          document.getElementById("top")?.scrollIntoView({ behavior: "smooth" });
-          setTimeout(() => {
-            document.querySelector<HTMLButtonElement>(".hero .btn-primary")?.click();
-          }, 650);
+          (window as any).__funnel?.("connect_click");
+          location.assign("/signup");
         }}
       />
     </div>

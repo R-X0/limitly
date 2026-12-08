@@ -76,7 +76,8 @@ test("summary counts sessions, signed-in users, referrer hosts and paths", async
   const s1 = "a".repeat(32);
   const s2 = "b".repeat(32);
   const view = (p: string, sid: string, extra: Record<string, string> = {}) =>
-    fetch(`${base}${p}`, { headers: { ...HTML, cookie: `cu_sid=${sid}`, ...extra } });
+    // redirect: "manual": signed-out dashboard pages redirect to /login, which would be a second page view.
+    fetch(`${base}${p}`, { headers: { ...HTML, cookie: `cu_sid=${sid}`, ...extra }, redirect: "manual" });
   const start = (await summary()).body;
 
   await view("/", s1, { referer: "https://www.reddit.com/r/ClaudeAI/comments/x" });

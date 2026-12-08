@@ -98,3 +98,19 @@ export async function sql<T extends Record<string, unknown> = Record<string, unk
     await client.end();
   }
 }
+
+/**
+ * A signed-in Limitly user for HTTP tests: creates the user and a login
+ * session directly in the store and returns the `lm_user=...` cookie pair.
+ */
+export async function userCookie(
+  store: {
+    createUser(email: string, passwordHash: string): Promise<{ id: string } | null>;
+    createUserSession(userId: string): Promise<string>;
+  },
+  email = `user-${randomBytes(4).toString("hex")}@test.io`
+): Promise<string> {
+  const user = await store.createUser(email, "scrypt$unused");
+  if (!user) throw new Error(`test user ${email} already exists`);
+  return `lm_user=${await store.createUserSession(user.id)}`;
+}
