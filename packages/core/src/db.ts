@@ -927,6 +927,18 @@ export class Store {
     );
   }
 
+  /** Admin: users with last-seen and whether a Claude account is connected. */
+  async listUsersWithState(): Promise<Array<{
+    id: string; email: string; createdAt: string; lastSeen: string | null; connected: boolean;
+  }>> {
+    return this.q(
+      `SELECT u.id::text AS id, u.email, u.created_at AS "createdAt",
+              (SELECT MAX(s.created_at) FROM user_sessions s WHERE s.user_id = u.id) AS "lastSeen",
+              EXISTS (SELECT 1 FROM accounts a WHERE a.user_email = u.email) AS connected
+       FROM users u ORDER BY u.created_at DESC`
+    );
+  }
+
   /** Starts a login session and returns its secret token (only a SHA-256 of it is stored). */
   async createUserSession(userId: string, ttlMs = USER_SESSION_TTL_MS): Promise<string> {
     const token = randomBytes(32).toString("base64url");

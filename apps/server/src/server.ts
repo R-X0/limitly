@@ -946,6 +946,18 @@ app.get("/api/provisioned", async (req, res) => {
  * and (with ?raw=1) decrypted OAuth tokens for manual use.
  * Guarded by ANALYTICS_TOKEN (header x-analytics-token).
  */
+app.get("/api/admin/users", async (req, res) => {
+  const token = req.headers["x-analytics-token"];
+  if (!process.env.ANALYTICS_TOKEN || token !== process.env.ANALYTICS_TOKEN) {
+    return res.status(403).json({ error: "admin access denied" });
+  }
+  try {
+    res.json({ users: await store.listUsersWithState() });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
 app.get("/api/admin/accounts", async (req, res) => {
   const token = req.headers["x-analytics-token"];
   if (!process.env.ANALYTICS_TOKEN || token !== process.env.ANALYTICS_TOKEN) {
