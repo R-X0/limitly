@@ -26,31 +26,14 @@ import { MODEL_COLORS, Meter, ModelStack, fmtDuration } from "./ui.js";
  * 1. Fetch { authorize_url, state } from /auth/connect?format=json.
  * 2. Open the authorize URL in a NEW tab (target=_blank).
  * 3. Show a paste-your-code form inline; submit POSTs to /auth/callback.
+ * Shared by the landing hero (guest path) and the dashboard (saved-account path):
+ * same endpoints, same token capture, same storage.
  */
-export function ConnectClaude({
-  onConnected,
-  secondary,
-}: {
-  onConnected: () => void;
-  secondary?: React.ReactNode;
-}): React.ReactElement {
+function useConnectFlow(onConnected: () => void) {
   const [state, setState] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [local, setLocal] = useState<{ setup_command: string } | null>(null);
-
-  const startLocal = async () => {
-    setError(null);
-    try {
-      const res = await fetch("/api/local/accounts", { method: "POST", headers: { "content-type": "application/json" } });
-      const data = (await res.json()) as { setup_command?: string; error?: string };
-      if (!res.ok || !data.setup_command) throw new Error(data.error ?? `failed (${res.status})`);
-      setLocal({ setup_command: data.setup_command });
-    } catch (err) {
-      setError(String(err instanceof Error ? err.message : err));
-    }
-  };
 
   const start = async () => {
     setError(null);
@@ -86,6 +69,72 @@ export function ConnectClaude({
     }
   };
 
+  return { state, code, setCode, error, busy, start, submit };
+}
+type ConnectFlow = ReturnType<typeof useConnectFlow>;
+
+/** Step 2 of the connect flow: paste the code Claude shows after approval. */
+function PasteCodeForm({ flow }: { flow: ConnectFlow }) {
+  return (
+    <form className="paste-form" onSubmit={flow.submit}>
+      <div className="paste-step">
+        <span className="step-num">2</span>
+        <p>
+          Approve access in the new tab. That page shows an <strong>authorization code</strong>: copy it, close the
+          tab, and paste it here.
+        </p>
+      </div>
+      <input type="hidden" name="state" value={flow.state ?? ""} />
+      <div className="paste-row">
+        <input
+          type="text"
+          name="code"
+          value={flow.code}
+          onChange={(e) => flow.setCode(e.target.value)}
+          placeholder="Paste the code shown on the authorization page"
+          autoFocus
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <button className="btn btn-primary" type="submit" disabled={flow.busy || !flow.code.trim()}>
+          {flow.busy ? "Connecting…" : "Submit code"}
+        </button>
+      </div>
+      {flow.error && <p className="error">{flow.error}</p>}
+      <p className="fineprint">
+        Tab didn't open?{" "}
+        <a href="/auth/connect" target="_blank" rel="noopener">
+          Open the authorization page
+        </a>{" "}
+        and come back here.
+      </p>
+    </form>
+  );
+}
+
+export function ConnectClaude({
+  onConnected,
+  secondary,
+}: {
+  onConnected: () => void;
+  secondary?: React.ReactNode;
+}): React.ReactElement {
+  const flow = useConnectFlow(onConnected);
+  const [error, setError] = useState<string | null>(null);
+  const [local, setLocal] = useState<{ setup_command: string } | null>(null);
+
+  const startLocal = async () => {
+    setError(null);
+    try {
+      const res = await fetch("/api/local/accounts", { method: "POST", headers: { "content-type": "application/json" } });
+      const data = (await res.json()) as { setup_command?: string; error?: string };
+      if (!res.ok || !data.setup_command) throw new Error(data.error ?? `failed (${res.status})`);
+      setLocal({ setup_command: data.setup_command });
+    } catch (err) {
+      setError(String(err instanceof Error ? err.message : err));
+    }
+  };
+
   if (local) {
     return (
       <div className="paste-form">
@@ -113,55 +162,22 @@ export function ConnectClaude({
     );
   }
 
-  if (state === null) {
+  if (flow.state === null) {
     return (
       <div className="connect">
         <div className="cta-row">
-          <button className="btn btn-primary btn-lg" onClick={start}>
+          <button className="btn btn-primary btn-lg" onClick={flow.start}>
             Connect Claude
             <IconArrowRight size={18} />
           </button>
+          {secondary}
         </div>
-        {error && <p className="error">{error}</p>}
+        {(flow.error ?? error) && <p className="error">{flow.error ?? error}</p>}
       </div>
     );
   }
 
-  return (
-    <form className="paste-form" onSubmit={submit}>
-      <div className="paste-step">
-        <span className="step-num">2</span>
-        <p>
-          Approve access in the new tab. That page shows an <strong>authorization code</strong>: copy it, close the
-          tab, and paste it here.
-        </p>
-      </div>
-      <input type="hidden" name="state" value={state} />
-      <div className="paste-row">
-        <input
-          type="text"
-          name="code"
-          value={code}
-          onChange={(e) => setCode(e.target.value)}
-          placeholder="Paste the code shown on the authorization page"
-          autoFocus
-          autoComplete="off"
-          spellCheck={false}
-        />
-        <button className="btn btn-primary" type="submit" disabled={busy || !code.trim()}>
-          {busy ? "Connecting…" : "Submit code"}
-        </button>
-      </div>
-      {error && <p className="error">{error}</p>}
-      <p className="fineprint">
-        Tab didn't open?{" "}
-        <a href="/auth/connect" target="_blank" rel="noopener">
-          Open the authorization page
-        </a>{" "}
-        and come back here.
-      </p>
-    </form>
-  );
+  return <PasteCodeForm flow={flow} />;
 }
 
 /** Copies `text` to the clipboard and flips to a check mark for 1.6s. */
@@ -402,37 +418,37 @@ const HOW: Array<{ n: string; title: string; body: string }> = [
   {
     n: "01",
     title: "Start the clock before you sit down",
-    body: "The window scheduler opens your 5-hour window early, so resets land mid-day instead of mid-flow.",
+    body: "The window scheduler opens your 5-hour window at a time you pick, so resets land mid-day instead of mid-task.",
   },
   {
     n: "02",
     title: "Spend it before it expires",
-    body: "Use-it-or-lose-it nudges fire while a window still has capacity, so headroom becomes work.",
+    body: "A use-it-or-lose-it alert fires 30 minutes before a window resets with capacity left.",
   },
   {
     n: "03",
     title: "Pace the burn",
-    body: "Burn-rate ETA and the per-model split tell you when to drop from Opus to Sonnet or Haiku.",
+    body: "The burn-rate ETA and per-model split show when to switch from Opus to Sonnet or Haiku.",
   },
 ];
 
 const FEATURES: Array<{ icon: React.ReactNode; title: string; body: string }> = [
-  { icon: <IconClock />, title: "5-hour limit management", body: "Live percentage of your rolling window, with a to-the-second reset." },
-  { icon: <IconCalendar />, title: "Weekly limits", body: "Your weekly cap side by side, so Friday never surprises you." },
-  { icon: <IconHourglass />, title: "Use it or lose it", body: "A nudge before a window resets with capacity still unused." },
-  { icon: <IconFlame />, title: "Burn-rate ETA", body: "Tells you when you'll hit the wall at your current pace." },
-  { icon: <IconCalendarClock />, title: "Window scheduler", body: "Start your 5-hour clock at a chosen time, every day." },
-  { icon: <IconBell />, title: "Reset alerts", body: "Pings at 50, 75 and 90%, and the moment your quota resets." },
+  { icon: <IconClock />, title: "5-hour window", body: "Live percentage used and a countdown to the second it resets." },
+  { icon: <IconCalendar />, title: "Weekly limit", body: "Your weekly cap next to the 5-hour window, with its reset day." },
+  { icon: <IconHourglass />, title: "Use it or lose it", body: "An alert before a window resets with capacity unused." },
+  { icon: <IconFlame />, title: "Burn-rate ETA", body: "When you will hit the limit at your current pace." },
+  { icon: <IconCalendarClock />, title: "Window scheduler", body: "Starts your 5-hour clock at a set time each day." },
+  { icon: <IconBell />, title: "Reset alerts", body: "Alerts at 50, 75 and 90%, and when your quota resets." },
 ];
 
 /** Works with no install: the key comes from Settings, CLI & statusline. */
 const STATUSLINE_CMD = 'curl -s "https://limitly.io/api/statusline?key=$LIMITLY_KEY"';
 
 const STATS: Array<{ value: string; label: string }> = [
-  { value: "30%", label: "more usable capacity — from the plan you already pay for" },
+  { value: "30%", label: "more usable capacity from the plan you already pay for" },
   { value: "5h", label: "windows timed to your workday, not your first prompt" },
-  { value: "1s", label: "live reset countdown, always one glance away" },
-  { value: "$0", label: "to start. No card, no trial clock" },
+  { value: "1s", label: "reset countdown resolution" },
+  { value: "$0", label: "to start. No signup, no card" },
 ];
 
 type Cell = "yes" | "no" | string;
@@ -453,20 +469,24 @@ function CompareCell({ v }: { v: Cell }) {
 
 const FAQ: Array<{ q: string; a: string }> = [
   {
+    q: "Do I need to sign up?",
+    a: "No. Try it now connects your Claude account and opens your dashboard in this browser. Save my account adds an email and password so you can open the same dashboard from any browser or device. You can save from the dashboard at any time.",
+  },
+  {
     q: "Where does the 30% come from?",
-    a: "Your plan's capacity is metered in 5-hour windows. If you use Claude in bursts, an unmanaged window often expires with 1–2 hours of headroom left. Across a workday, that adds up to 20–40% of your plan going unspent. 30% is the conservative midpoint — and Limitly doesn't raise your limits, it stops you wasting the ones you have.",
+    a: "Your plan's capacity is metered in 5-hour windows. If you use Claude in bursts, a window often resets with 1 to 2 hours of headroom left. Across a workday that is 20 to 40% of your plan unspent, and 30% is the midpoint. Limitly does not raise your limits. It helps you use the ones you have.",
   },
   {
     q: "How does Limitly help me get more out of my plan?",
-    a: "Plans lose capacity two ways: windows that reset with usage left, and windows that start at the wrong time. Limitly times your 5-hour windows to your workday, nudges you before unused capacity expires, and paces your burn rate, so less of the plan you pay for expires unused. It does not raise your limits: the weekly cap still applies.",
+    a: "Plans lose capacity two ways: windows that reset with usage left, and windows that start at the wrong time. Limitly times your 5-hour windows to your workday, alerts you before unused capacity expires, and shows your burn rate. The weekly cap still applies.",
   },
   {
     q: "Does tracking use my tokens?",
-    a: "No. Reading your limits costs nothing. The only call Limitly ever makes on your behalf is the optional window scheduler: one 1-token Haiku request to start your clock.",
+    a: "No. Reading your limits costs nothing. The only request Limitly makes on your behalf is the optional window scheduler: one 1-token Haiku message to start your clock.",
   },
   {
     q: "Is my Claude account safe?",
-    a: "Yes. Limitly uses the same official OAuth flow as claude /login — we can only read your usage and limits, never your conversations. Your access keys are encrypted at rest, and you can disconnect Limitly at any time from your Claude account settings. Details in the Terms; we never ask for your password or a credit card.",
+    a: "Limitly uses the same official OAuth flow as claude /login. It reads your usage and limits, never your conversations. Access tokens are encrypted at rest, and you can disconnect Limitly at any time from your Claude account settings. Limitly never asks for your Claude password or a card. Details are in the Terms.",
   },
   {
     q: "Is Limitly made by Anthropic?",
@@ -476,8 +496,8 @@ const FAQ: Array<{ q: string; a: string }> = [
 
 const PROOF: Array<{ icon: React.ReactNode; label: string }> = [
   { icon: <IconCode size={16} />, label: "Open source" },
-  { icon: <IconEyeOff size={16} />, label: "No telemetry" },
-  { icon: <IconCard size={16} />, label: "No credit card" },
+  { icon: <IconEyeOff size={16} />, label: "Read-only access" },
+  { icon: <IconCard size={16} />, label: "No signup or card" },
 ];
 
 /**
@@ -539,12 +559,12 @@ function StickyCta({ onClick }: { onClick: () => void }): React.ReactElement | n
   }, []);
   if (closed) return null;
   return (
-    <div className={`sticky-cta${show ? " show" : ""}`} role="complementary" aria-label="Connect Claude">
+    <div className={`sticky-cta${show ? " show" : ""}`} role="complementary" aria-label="Try Limitly">
       <span className="sticky-note">
-        <b>Free</b> · no card · <b>10 seconds</b> to your dashboard
+        <b>Free</b> · no signup · read-only
       </span>
       <button className="btn btn-primary" onClick={onClick}>
-        Connect Claude <IconArrowRight size={16} />
+        Try it now <IconArrowRight size={16} />
       </button>
       <button className="sticky-close" aria-label="Dismiss" onClick={() => setClosed(true)}>
         <IconX size={15} />
@@ -553,8 +573,26 @@ function StickyCta({ onClick }: { onClick: () => void }): React.ReactElement | n
   );
 }
 
-/** Public marketing page at /. Its "Connect Claude" buttons lead to /signup; connecting is step two after sign-in. */
+/**
+ * Public marketing page at /. Two entry paths:
+ * - Guest ("Try it now"): straight into the Claude OAuth connect flow, no
+ *   signup. The callback sets the account cookie, which opens the dashboard.
+ * - Saved account ("Save my account"): email + password at /signup first,
+ *   then connect Claude from the dashboard.
+ * Funnel: guest_try or signup_start fires before connect_click/oauth_complete.
+ */
 export function Landing(): React.ReactElement {
+  const flow = useConnectFlow(() => location.assign("/dashboard"));
+  const tryGuest = () => {
+    (window as any).__funnel?.("guest_try");
+    void flow.start();
+  };
+  /** Lower-page CTAs: start the guest flow and bring the paste form (in the hero) into view. */
+  const tryGuestFromBelow = () => {
+    tryGuest();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   return (
     <div className="landing" id="top">
       <header className="nav">
@@ -575,36 +613,45 @@ export function Landing(): React.ReactElement {
         <div className="hero-bg" aria-hidden="true" />
         <div className="container hero-inner">
           <a className="eyebrow" href="#how">
-            <span className="eyebrow-tag">Free</span> Stop leaving capacity on the table
+            <span className="eyebrow-tag">Free</span> Live 5-hour and weekly limits for Claude
             <IconArrowRight size={14} />
           </a>
           <h1>
-            See exactly where your Claude quota goes — <span className="hl">in 10 seconds</span>
+            See where your Claude quota goes — <span className="hl">1 click, no signup.</span>
           </h1>
           <p className="hero-sub">
-            Your limits reset every 5 hours whether you watch them or not. Most people lose 30% of what they pay for.
-            Limitly shows you everything, live — and pings you before it's gone.
+            Live 5-hour and weekly usage, a countdown to each reset, and an alert before unused capacity expires.
+            Connect through Claude's official sign-in. Add an email later only if you want the dashboard on other
+            devices.
           </p>
-          <div className="connect">
-            <div className="cta-row">
-              <a className="btn btn-primary btn-lg" href="/signup" onClick={() => (window as any).__funnel?.("connect_click")}>
-                Connect Claude
-                <IconArrowRight size={18} />
-              </a>
+          {flow.state === null ? (
+            <div className="connect">
+              <div className="cta-row">
+                <button className="btn btn-primary btn-lg" onClick={tryGuest}>
+                  Try it now — 1 click
+                  <IconArrowRight size={18} />
+                </button>
+                <a className="btn btn-ghost btn-lg" href="/signup">
+                  Save my account
+                </a>
+              </div>
+              {flow.error && <p className="error">{flow.error}</p>}
             </div>
-          </div>
+          ) : (
+            <PasteCodeForm flow={flow} />
+          )}
           <div className="hero-trust">
-            <span><IconCheck size={14} className="cmp-yes" /> Official Anthropic OAuth</span>
+            <span><IconCheck size={14} className="cmp-yes" /> Official Claude sign-in</span>
             <span><IconEyeOff size={14} /> Read-only usage</span>
-            <span><IconGauge size={14} /> Encrypted at rest</span>
-            <span><IconCard size={14} /> No credit card</span>
+            <span><IconGauge size={14} /> Tokens encrypted at rest</span>
+            <span><IconCard size={14} /> No email or card to try</span>
           </div>
           <UserCounter />
           <ul className="hero-get">
-            <li><IconCheck size={16} /> <strong>Every limit, live</strong> — 5-hour + weekly, one glance</li>
-            <li><IconCheck size={16} /> <strong>Drain detector</strong> — see what's really eating it</li>
-            <li><IconCheck size={16} /> <strong>Nudged before you lose it</strong> — alerts at 75% &amp; 90%</li>
-            <li><IconCheck size={16} /> <strong>Free forever</strong> — email + password, no card</li>
+            <li><IconCheck size={16} /><span><strong>Every limit, live.</strong> 5-hour and weekly in one view.</span></li>
+            <li><IconCheck size={16} /><span><strong>Drain detector.</strong> Flags fast burns and windows that expire unused.</span></li>
+            <li><IconCheck size={16} /><span><strong>Alerts before you lose it.</strong> At 50, 75 and 90%, and before a reset.</span></li>
+            <li><IconCheck size={16} /><span><strong>Free.</strong> Try it without signup. Add an email to keep it.</span></li>
           </ul>
           <div className="hero-mock-wrap">
             <div className="hero-glow" aria-hidden="true" />
@@ -616,24 +663,24 @@ export function Landing(): React.ReactElement {
       <section className="section easy" id="easy">
         <div className="container">
           <div className="section-head">
-            <span className="kicker">Stupid simple</span>
-            <h2>One click. Ten seconds. Done forever.</h2>
+            <span className="kicker">Setup</span>
+            <h2>Connect once. It updates itself.</h2>
           </div>
           <div className="easy-grid">
             <div className="easy-step">
               <span className="easy-n">1</span>
-              <div className="easy-visual">Click &ldquo;Connect Claude&rdquo;</div>
-              <p>One button. Opens Claude&rsquo;s own login — the same one as <code>claude /login</code>.</p>
+              <div className="easy-visual">Click &ldquo;Try it now&rdquo;</div>
+              <p>Opens Claude&rsquo;s own sign-in in a new tab, the same flow as <code>claude /login</code>. No Limitly account needed.</p>
             </div>
             <div className="easy-step">
               <span className="easy-n">2</span>
-              <div className="easy-visual">Approve once</div>
-              <p>One click on the authorization page. No code to paste if your browser remembers you.</p>
+              <div className="easy-visual">Approve and paste the code</div>
+              <p>Claude shows an authorization code after you approve. Paste it into Limitly.</p>
             </div>
             <div className="easy-step">
               <span className="easy-n">3</span>
-              <div className="easy-visual">Your dashboard fills itself</div>
-              <p>Live in seconds — meters, countdowns, drain history, alerts. It updates itself from then on.</p>
+              <div className="easy-visual">Your dashboard fills in</div>
+              <p>Meters, reset countdowns and alerts appear after the first read, then refresh every 10 minutes.</p>
             </div>
           </div>
         </div>
@@ -667,11 +714,11 @@ export function Landing(): React.ReactElement {
         <div className="container">
           <div className="section-head">
             <span className="kicker">Where your quota goes</span>
-            <h2>Most plans don't run out. They leak.</h2>
+            <h2>Most plans don't run out. They expire unused.</h2>
             <p className="section-sub">
-              Windows that open at the wrong time. Capacity that resets while you're in a meeting. A day of Claude
-              bursts easily leaves 1–2 hours of every 5-hour window unspent — that's 20–40% of your plan expiring
-              unused. Limitly plugs the leak with the scheduler, use-it-or-lose-it nudges, and burn-rate pacing.
+              Windows open at the wrong time, and capacity resets while you are in a meeting. If you use Claude in
+              bursts, 1 to 2 hours of each 5-hour window often go unspent: 20 to 40% of your plan. Limitly recovers it
+              with the window scheduler, use-it-or-lose-it alerts and burn-rate pacing.
             </p>
           </div>
           <WorkdayTimeline />
@@ -691,7 +738,7 @@ export function Landing(): React.ReactElement {
         <div className="container">
           <div className="section-head">
             <span className="kicker">Features</span>
-            <h2>Everything you need to pace your day.</h2>
+            <h2>What Limitly tracks.</h2>
           </div>
           <div className="features">
             {FEATURES.map((f) => (
@@ -709,9 +756,10 @@ export function Landing(): React.ReactElement {
         <div className="container compare-wrap">
           <div className="section-head">
             <span className="kicker">Compare</span>
-            <h2>Other trackers tell you where you are. Limitly gets you further.</h2>
+            <h2>Other trackers report usage. Limitly helps you use what is left.</h2>
             <p className="section-sub">
-              40+ Claude usage trackers exist. They watch. Limitly is the only one that recovers capacity: a window scheduler, use-it-or-lose-it nudges, and burn-rate pacing that turn headroom into work.
+              Most Claude usage trackers show a number. Limitly adds a window scheduler, use-it-or-lose-it alerts and
+              burn-rate pacing.
             </p>
           </div>
           <div className="compare" role="table">
@@ -747,7 +795,7 @@ export function Landing(): React.ReactElement {
         <div className="container">
           <div className="section-head">
             <span className="kicker">Pricing</span>
-            <h2>Free where it counts. No subscription, ever.</h2>
+            <h2>Free. Pro is a one-time $9.</h2>
           </div>
           <div className="pricing">
             <div className="price-card featured">
@@ -760,13 +808,13 @@ export function Landing(): React.ReactElement {
               <ul>
                 <li><IconCheck size={16} /> 5-hour &amp; weekly limit management</li>
                 <li><IconCheck size={16} /> Windows timed to your workday</li>
-                <li><IconCheck size={16} /> Use-it-or-lose-it nudges &amp; reset alerts</li>
+                <li><IconCheck size={16} /> Use-it-or-lose-it and reset alerts</li>
                 <li><IconCheck size={16} /> Burn-rate ETA</li>
                 <li><IconCheck size={16} /> Window scheduler</li>
                 <li><IconCheck size={16} /> Per-model breakdown</li>
               </ul>
               <a className="btn btn-primary btn-block" href="#top">
-                Get started free
+                Try it free
               </a>
             </div>
             <div className="price-card">
@@ -782,7 +830,7 @@ export function Landing(): React.ReactElement {
                 <li><IconCheck size={16} /> Lifetime updates</li>
               </ul>
               <a className="btn btn-ghost btn-block" href="#top">
-                Start free, upgrade anytime
+                Start free, upgrade later
               </a>
             </div>
           </div>
@@ -795,8 +843,8 @@ export function Landing(): React.ReactElement {
             <span className="kicker">Also available</span>
             <h2>Prefer a terminal?</h2>
             <p className="section-sub">
-              Connect once above, then copy your personal statusline command from Settings. Optional — the web dashboard
-              is the main experience.
+              Connect once, then copy your statusline command from Settings, CLI &amp; statusline. It prints your usage
+              in one line.
             </p>
           </div>
           <div className="terminal">
@@ -829,10 +877,10 @@ export function Landing(): React.ReactElement {
             <img
               className="demo-gif"
               src="/demo.gif"
-              alt="Demo: the Limitly dashboard populating itself live after connecting — meters filling to 73%, weekly to 41%, alerts appearing"
+              alt="Demo: the Limitly dashboard filling in after connecting. The 5-hour meter reaches 73%, weekly 41%, and alerts appear"
               loading="lazy"
             />
-            <figcaption>Live capture: connect once — your dashboard fills itself in seconds and keeps updating. No refresh, nothing to configure.</figcaption>
+            <figcaption>Recorded after connecting: the dashboard fills in and keeps updating without a page refresh.</figcaption>
           </figure>
           <img
             className="landing-shot"
@@ -882,11 +930,11 @@ export function Landing(): React.ReactElement {
       <section className="cta-band">
         <div className="container cta-inner">
           <IconGauge size={28} />
-          <h2>Your plan resets in 5 hours. What's left in this window?</h2>
-          <p>Connect in about 10 seconds. Free, read-only, no card. Start spending what your plan already pays for.</p>
-          <a className="btn btn-primary btn-lg" href="#top">
-            Connect Claude <IconArrowRight size={18} />
-          </a>
+          <h2>What is left in your current 5-hour window?</h2>
+          <p>Free and read-only. No signup or card to try.</p>
+          <button className="btn btn-primary btn-lg" onClick={tryGuestFromBelow}>
+            Try it now — 1 click <IconArrowRight size={18} />
+          </button>
         </div>
       </section>
 
@@ -902,12 +950,7 @@ export function Landing(): React.ReactElement {
           <span className="footer-meta">Built with Claude · Not affiliated with Anthropic</span>
         </div>
       </footer>
-      <StickyCta
-        onClick={() => {
-          (window as any).__funnel?.("connect_click");
-          location.assign("/signup");
-        }}
-      />
+      <StickyCta onClick={tryGuestFromBelow} />
     </div>
   );
 }

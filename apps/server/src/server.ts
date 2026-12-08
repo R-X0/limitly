@@ -20,11 +20,17 @@
  *   ANALYTICS_RETENTION_DAYS page-view retention (default 90)
  *   SESSION_SECRET      signs the per-browser Claude-account cookies
  *
- * Sign-in: users sign up with email + password (/api/auth/*). The login is a
- * random token in the HttpOnly `lm_user` cookie, stored hashed in user_sessions
- * (30 days). The dashboard pages and the dashboard API require it; the public
- * landing page, OAuth connect flow, CLI/statusline, local-agent ingest and
- * owner-token endpoints do not.
+ * Sign-in is optional. Two ways into the dashboard:
+ *   - Guest (one click): the OAuth callback sets the signed `cu_session`
+ *     cookie for the new Claude account. While that account has no owner
+ *     (accounts.user_email IS NULL) the cookie alone opens the dashboard.
+ *   - Saved account: email + password (/api/auth/*). The login is a random
+ *     token in the HttpOnly `lm_user` cookie, stored hashed in user_sessions
+ *     (30 days). Signing up or logging in claims this browser's guest accounts.
+ * The dashboard pages and API need one of the two. Once an account is owned by
+ * a user, only that user's login opens it. The public landing page, OAuth
+ * connect flow, CLI/statusline, local-agent ingest and owner-token endpoints
+ * need neither.
  */
 import express from "express";
 import path from "node:path";
@@ -274,14 +280,35 @@ function isPublicApi(req: express.Request): boolean {
   return false;
 }
 
+const APP_PAGES = ["/dashboard", "/autopilot", "/history", "/alerts", "/settings"];
+
+/**
+ * Guest session: no Limitly login, but a signed `cu_session` cookie for a
+ * Claude account nobody has claimed yet (the one-click path). Resolved only
+ * for API calls and dashboard pages, so assets and the landing page skip the
+ * lookup.
+ */
+const guestOf = (req: express.Request): string | null => (req as any).guestAccountId ?? null;
+app.use(async (req, _res, next) => {
+  (req as any).guestAccountId = null;
+  const id = (req as any).sessionAccountId as string | null | undefined;
+  if (!id || userOf(req) || !(req.path.startsWith("/api/") || APP_PAGES.includes(req.path))) return next();
+  try {
+    const account = await store.getAccount(id);
+    if (account && !account.user_email) (req as any).guestAccountId = account.id;
+  } catch (err) {
+    console.error("[auth] guest session lookup failed:", String(err));
+  }
+  next();
+});
+
 app.use((req, res, next) => {
-  if (!req.path.startsWith("/api/") || isPublicApi(req) || userOf(req)) return next();
+  if (!req.path.startsWith("/api/") || isPublicApi(req) || userOf(req) || guestOf(req)) return next();
   res.status(401).json({ error: "login required", code: "auth_required" });
 });
 
-/** Dashboard pages need a login; the sign-in pages bounce a signed-in user to the dashboard. */
-const APP_PAGES = ["/dashboard", "/autopilot", "/history", "/alerts", "/settings"];
-app.get(APP_PAGES, (req, res, next) => (userOf(req) ? next() : res.redirect(302, "/login")));
+/** Dashboard pages need a login or a guest session; the sign-in pages bounce a signed-in user to the dashboard. */
+app.get(APP_PAGES, (req, res, next) => (userOf(req) || guestOf(req) ? next() : res.redirect(302, "/login")));
 app.get(["/login", "/signup"], (req, res, next) => (userOf(req) ? res.redirect(302, "/dashboard") : next()));
 
 /**
@@ -364,15 +391,21 @@ app.post("/api/auth/logout", async (req, res) => {
 app.get("/api/auth/me", (req, res) => {
   const user = userOf(req);
   res.setHeader("cache-control", "no-store");
-  if (!user) return res.status(401).json({ error: "not logged in" });
+  // `guest`: no login, but this browser holds an unclaimed Claude account (one-click path).
+  if (!user) return res.status(401).json({ error: "not logged in", guest: !!guestOf(req) });
   res.json({ user: { id: user.id, email: user.email } });
 });
 
-/** An account row is usable by the signed-in user when it is theirs or not owned by anyone yet. */
+/**
+ * An account row is usable by the signed-in user when it is theirs or not owned
+ * by anyone yet. Without a login (guest), only unowned accounts are usable: a
+ * saved account needs its owner's login.
+ */
 function ownedByUser(req: express.Request, account: Account | null): boolean {
   if (!account) return false;
   const user = userOf(req);
-  return !user || !account.user_email || account.user_email === user.email;
+  if (!user) return !account.user_email;
+  return !account.user_email || account.user_email === user.email;
 }
 
 // ---- OAuth (Claude platform code flow) ----

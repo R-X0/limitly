@@ -141,7 +141,7 @@
       @keyframes cta-shimmer { 0% { left: -80%; } 55%, 100% { left: 130%; } }
 
       .hero-trust {
-        display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 16px;
+        display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 14px; margin-top: 16px;
       }
       .hero-trust span {
         display: inline-flex; align-items: center; gap: 6px;
@@ -281,6 +281,7 @@
       .hl { background: linear-gradient(90deg, #6366f1, #8b5cf6); -webkit-background-clip: text; background-clip: text; color: transparent; }
       .landing h1 { font-size: clamp(30px, 4.6vw, 46px); }
       .easy-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 26px; }
+      @media (max-width: 720px) { .easy-grid { grid-template-columns: 1fr; } }
       .easy-step {
         background: var(--panel, #161b22); border: 1px solid var(--line, #30363d);
         border-radius: 14px; padding: 22px; position: relative; text-align: center;
@@ -314,6 +315,7 @@
         font-size: 14px; color: var(--fg); opacity: 0.92;
       }
       .hero-get li svg { color: #34d399; flex: none; }
+      .hero-get li span { text-align: left; }
       @media (max-width: 720px) { .hero-get { grid-template-columns: 1fr; } }
 
       /* Live social-proof counter */
@@ -767,6 +769,23 @@
       .notifs-more { font-size: 12.5px; color: var(--muted); justify-self: end; }
       .notifs-more:hover { color: var(--clay-soft); }
       .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
+      /* guests: dismissible "save your account" offer above the overview */
+      .save-card {
+        position: relative; display: flex; align-items: center; justify-content: space-between; gap: 16px 24px;
+        flex-wrap: wrap; margin-bottom: 16px; padding-right: 52px;
+        border-color: rgba(217, 119, 87, 0.32); background: linear-gradient(180deg, rgba(217, 119, 87, 0.07), rgba(217, 119, 87, 0) 70%), var(--card);
+      }
+      .save-card:hover { border-color: rgba(217, 119, 87, 0.45); }
+      .save-card-body { flex: 1 1 320px; min-width: 0; display: grid; gap: 6px; }
+      .save-card-body h2 { font-size: 15px; font-weight: 600; color: var(--fg); letter-spacing: -0.01em; }
+      .save-card-body p { margin: 0; line-height: 1.55; max-width: 62ch; }
+      .save-card-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+      .save-card-close {
+        position: absolute; top: 12px; right: 12px; width: 30px; height: 30px; display: grid; place-items: center;
+        border: 0; border-radius: 8px; background: none; color: var(--muted); cursor: pointer; transition: background var(--t), color var(--t);
+      }
+      .save-card-close:hover { background: rgba(250, 249, 245, 0.06); color: var(--fg); }
+      @media (max-width: 560px) { .save-card { padding-right: 18px; } .save-card-body { padding-right: 34px; } }
       .autopilot-card.on { border-color: rgba(217, 119, 87, 0.28); }
       .mode-pill { font-size: 11.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border-2); color: var(--muted); }
       .mode-pill.mode-autopilot, .mode-pill.mode-fixed { color: #f3c2aa; border-color: rgba(217, 119, 87, 0.4); background: rgba(217, 119, 87, 0.1); }

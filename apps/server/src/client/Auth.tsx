@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { IconArrowRight, Logo } from "./icons.js";
 import { api } from "./api.js";
 import type { AuthUser } from "./api.js";
@@ -7,7 +7,7 @@ import { Link } from "./router.js";
 const COPY = {
   signup: {
     title: "Create your account",
-    sub: "Free, no card. Next you'll connect Claude.",
+    sub: "Free, no card. Next, connect Claude.",
     submit: "Create account",
     busy: "Creating account…",
     passwordHint: "At least 8 characters",
@@ -27,9 +27,38 @@ const COPY = {
   },
 };
 
+/** Guests (one-click path) saving the dashboard they already have. */
+const GUEST_COPY = {
+  signup: {
+    title: "Save your account",
+    sub: "Add an email and password to open this dashboard from any browser. Your Claude account and history carry over.",
+    submit: "Save account",
+    busy: "Saving…",
+  },
+  login: {
+    title: "Log in",
+    sub: "Log in to an existing Limitly account. The Claude account connected in this browser is added to it.",
+    submit: "Log in",
+    busy: "Logging in…",
+  },
+};
+
 /** One-screen email + password form for /signup and /login. */
-export function AuthPage({ mode, onAuthed }: { mode: "signup" | "login"; onAuthed: (user: AuthUser) => void }) {
-  const t = COPY[mode];
+export function AuthPage({
+  mode,
+  guest = false,
+  onAuthed,
+}: {
+  mode: "signup" | "login";
+  guest?: boolean;
+  onAuthed: (user: AuthUser) => void;
+}) {
+  const t = guest ? { ...COPY[mode], ...GUEST_COPY[mode] } : COPY[mode];
+
+  // Funnel: the signup form opened (saved-account path, or a guest saving).
+  useEffect(() => {
+    if (mode === "signup") (window as any).__funnel?.("signup_start");
+  }, [mode]);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);

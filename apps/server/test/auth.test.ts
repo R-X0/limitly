@@ -84,24 +84,72 @@ test("login checks the password; logout ends the session", async () => {
   assert.equal((await fetch(`${base}/api/auth/me`, { headers: { cookie } })).status, 401, "the old token is revoked server-side");
 });
 
-test("the dashboard API needs a login; public endpoints stay open", async () => {
-  const acct = await mod.store.createAccount({ access_token: "AT", refresh_token: "RT", expires_in: 3600 }, null, null);
-  const accountCookie = `cu_session=${sign(acct.id)}`;
+test("the dashboard API needs a login or a guest session; public endpoints stay open", async () => {
   for (const p of ["/api/me", "/api/dashboard", "/api/settings", "/api/history", "/api/drain", "/api/accounts"]) {
-    const r = await fetch(`${base}${p}`, { headers: { cookie: accountCookie } });
+    const r = await fetch(`${base}${p}`);
     assert.equal(r.status, 401, p);
     assert.equal(((await r.json()) as any).code, "auth_required", p);
   }
+  const acct = await mod.store.createAccount({ access_token: "AT", refresh_token: "RT", expires_in: 3600 }, null, null);
   assert.equal((await fetch(`${base}/api/health`)).status, 200);
   assert.equal((await fetch(`${base}/api/statusline?key=${acct.api_key}`)).status, 200);
   assert.equal((await fetch(`${base}/api/me`, { headers: { "x-api-key": acct.api_key } })).status, 200, "CLI key still reads /api/me");
   assert.equal((await fetch(`${base}/api/analytics`)).status, 403, "owner-token endpoints keep their own check");
   assert.equal((await fetch(`${base}/api/ingest`, { method: "POST" })).status, 401, "ingest keeps its own key check");
   assert.equal((await fetch(`${base}/auth/connect?format=json`)).status, 200, "the OAuth connect flow is unchanged");
+  const forged = `cu_session=${acct.id}.${"0".repeat(64)}`;
+  assert.equal((await fetch(`${base}/api/me`, { headers: { cookie: forged } })).status, 401, "an unsigned account cookie is not a guest session");
 
   const login = await post("/api/auth/signup", { email: "cy@example.com", password: "cy-password-1" });
-  const cookie = `${userPair(login)}; ${accountCookie}`;
+  const cookie = `${userPair(login)}; cu_session=${sign(acct.id)}`;
   assert.equal((await fetch(`${base}/api/settings`, { headers: { cookie } })).status, 200);
+});
+
+test("guest path: the Claude-account cookie alone opens the dashboard until the account is saved", async () => {
+  const html = { accept: "text/html" };
+  const guest = await mod.store.createAccount({ access_token: "AT", refresh_token: "RT", expires_in: 3600 }, "guest-claude", null);
+  const browser = `cu_session=${sign(guest.id)}; cu_accounts=${sign(guest.id, "list:")}`;
+
+  for (const p of ["/api/me", "/api/dashboard", "/api/settings", "/api/history", "/api/drain", "/api/accounts"]) {
+    assert.equal((await fetch(`${base}${p}`, { headers: { cookie: browser } })).status, 200, p);
+  }
+  const me = (await (await fetch(`${base}/api/me`, { headers: { cookie: browser } })).json()) as any;
+  assert.equal(me.accountId, guest.id);
+  for (const p of ["/dashboard", "/settings", "/history"]) {
+    assert.equal((await fetch(`${base}${p}`, { headers: { ...html, cookie: browser }, redirect: "manual" })).status, 200, p);
+  }
+  const who = await fetch(`${base}/api/auth/me`, { headers: { cookie: browser } });
+  assert.equal(who.status, 401, "a guest is not a signed-in user");
+  assert.equal(((await who.json()) as any).guest, true);
+  assert.equal(((await (await fetch(`${base}/api/auth/me`)).json()) as any).guest, false);
+  assert.equal((await fetch(`${base}/signup`, { headers: { ...html, cookie: browser }, redirect: "manual" })).status, 200, "guests can open signup to save");
+
+  // Saving the account (signup) claims the guest account for the new user.
+  const saved = await post("/api/auth/signup", { email: "gus@example.com", password: "gus-password-1" }, browser);
+  assert.equal(saved.status, 201);
+  assert.equal((await mod.store.getAccount(guest.id))!.user_email, "gus@example.com");
+  const signedIn = pairs(saved).join("; ");
+  assert.equal(((await (await fetch(`${base}/api/me`, { headers: { cookie: signedIn } })).json()) as any).accountId, guest.id);
+
+  // From then on the bare account cookie is not enough: the owner's login is required.
+  const r = await fetch(`${base}/api/me`, { headers: { cookie: browser } });
+  assert.equal(r.status, 401);
+  assert.equal(((await r.json()) as any).code, "auth_required");
+  const page = await fetch(`${base}/dashboard`, { headers: { ...html, cookie: browser }, redirect: "manual" });
+  assert.equal(page.status, 302);
+  assert.equal(page.headers.get("location"), "/login");
+});
+
+test("a guest never sees saved accounts that linger in the browser's account list", async () => {
+  const t = { access_token: "AT", refresh_token: "RT", expires_in: 3600 };
+  const owned = await mod.store.createAccount(t, "owned-claude", null);
+  await mod.store.claimAccountsForUser("owner@example.com", [owned.id]);
+  const guest = await mod.store.createAccount(t, "guest-claude-2", null);
+  const browser = `cu_session=${sign(guest.id)}; cu_accounts=${sign([owned.id, guest.id].join(","), "list:")}`;
+  const listed = (await (await fetch(`${base}/api/accounts`, { headers: { cookie: browser } })).json()) as any;
+  assert.deepEqual(listed.accounts.map((a: any) => a.id), [guest.id]);
+  const sw = await post("/api/switch", { account_id: owned.id }, browser);
+  assert.equal(sw.status, 404, "a guest cannot switch into a saved account");
 });
 
 test("dashboard pages redirect to /login when signed out; sign-in pages redirect to /dashboard when signed in", async () => {

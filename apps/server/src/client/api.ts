@@ -181,15 +181,29 @@ export interface AuthUser {
   email: string;
 }
 
-/** The signed-in Limitly user, or null when logged out. */
-async function authMe(): Promise<AuthUser | null> {
+/**
+ * Who this browser is: a signed-in user, a guest (no login, but a Claude
+ * account connected through the one-click path), or neither.
+ */
+export interface AuthSession {
+  user: AuthUser | null;
+  guest: boolean;
+}
+
+async function authSession(): Promise<AuthSession> {
   try {
     const res = await fetch("/api/auth/me", { cache: "no-store" });
-    if (!res.ok) return null;
-    return ((await res.json()) as { user: AuthUser }).user;
+    const data = (await res.json().catch(() => null)) as { user?: AuthUser; guest?: boolean } | null;
+    if (res.ok && data?.user) return { user: data.user, guest: false };
+    return { user: null, guest: data?.guest === true };
   } catch {
-    return null;
+    return { user: null, guest: false };
   }
+}
+
+/** The signed-in Limitly user, or null when logged out or a guest. */
+async function authMe(): Promise<AuthUser | null> {
+  return (await authSession()).user;
 }
 
 export interface PingSettings {
@@ -230,6 +244,7 @@ export interface DrainEvent {
 
 export const api = {
   authMe,
+  authSession,
   signup: (email: string, password: string) =>
     request<{ ok: boolean; user: AuthUser }>("POST", "/api/auth/signup", { email, password }),
   login: (email: string, password: string) =>

@@ -9,6 +9,7 @@ import {
   IconGauge,
   IconLogOut,
   IconSparkle,
+  IconX,
   Logo,
 } from "./icons.js";
 import {
@@ -26,7 +27,7 @@ import {
   useNow,
 } from "./ui.js";
 import { api, browserTimezone } from "./api.js";
-import type { AuthUser, DashboardData, Me, WindowStat } from "./api.js";
+import type { AuthSession, AuthUser, DashboardData, Me, WindowStat } from "./api.js";
 import { Link, navigate, useRoute } from "./router.js";
 import { AuthPage } from "./Auth.js";
 import type { Route } from "./router.js";
@@ -59,41 +60,101 @@ function Boot() {
 
 /**
  * Top level: the landing page at / is public; /signup and /login are the
- * sign-in screens; everything else is the signed-in dashboard.
+ * sign-in screens; everything else is the dashboard. The dashboard opens for a
+ * signed-in user or a guest (one-click path: a Claude account connected in
+ * this browser without a Limitly login).
  */
 export function App(): React.ReactElement {
   const route = useRoute();
-  const [user, setUser] = useState<AuthUser | null | undefined>(undefined);
+  const [session, setSession] = useState<AuthSession | undefined>(undefined);
 
   useEffect(() => {
-    api.authMe().then(setUser);
+    api.authSession().then(setSession);
   }, []);
 
+  const user = session?.user ?? null;
+  const hasDashboard = !!user || !!session?.guest;
   const isAuthPage = route === "/login" || route === "/signup";
-  const redirect: string | null =
-    user === undefined ? null : user ? (route === "/" || isAuthPage ? "/dashboard" : null) : route === "/" || isAuthPage ? null : "/login";
+  // Signed-in users skip the landing and sign-in pages. Guests skip the landing
+  // page but may open /signup or /login to save their account.
+  const redirect: "/dashboard" | "/login" | null =
+    session === undefined
+      ? null
+      : route === "/"
+        ? hasDashboard ? "/dashboard" : null
+        : isAuthPage
+          ? user ? "/dashboard" : null
+          : hasDashboard ? null : "/login";
   useEffect(() => {
-    if (redirect) navigate(redirect as "/dashboard" | "/login", { replace: true });
+    if (redirect) navigate(redirect, { replace: true });
   }, [redirect]);
 
-  if (user === undefined || redirect) return <Boot />;
+  if (session === undefined || redirect) return <Boot />;
   if (route === "/") return <Landing />;
   if (isAuthPage) {
     return (
       <AuthPage
         key={route}
         mode={route === "/signup" ? "signup" : "login"}
+        guest={session.guest}
         onAuthed={(u) => {
-          setUser(u);
+          setSession({ user: u, guest: false });
           navigate("/dashboard", { replace: true });
         }}
       />
     );
   }
-  return <Dashboard user={user!} route={route} />;
+  return <Dashboard user={user} route={route} />;
 }
 
-function Dashboard({ user, route }: { user: AuthUser; route: Route }): React.ReactElement {
+const SAVE_CARD_DISMISSED = "limitly.save-card-dismissed";
+
+/**
+ * Guests only: a dismissible offer to add an email + password. Not a wall; the
+ * dashboard works the same without it.
+ */
+function SaveAccountCard() {
+  const [hidden, setHidden] = useState(() => {
+    try {
+      return localStorage.getItem(SAVE_CARD_DISMISSED) === "1";
+    } catch {
+      return false;
+    }
+  });
+  if (hidden) return null;
+  const dismiss = () => {
+    setHidden(true);
+    try {
+      localStorage.setItem(SAVE_CARD_DISMISSED, "1");
+    } catch {
+      /* storage unavailable: hidden until the next page load */
+    }
+  };
+  return (
+    <section className="card save-card" aria-label="Save your account">
+      <div className="save-card-body">
+        <h2>Save your account (email + password)</h2>
+        <p className="muted small">
+          This dashboard lives in this browser only. Add an email and password to open it from any browser or device.
+          Your connected Claude account and history carry over.
+        </p>
+      </div>
+      <div className="save-card-actions">
+        <Link to="/signup" className="btn btn-primary">
+          Save account
+        </Link>
+        <button type="button" className="btn btn-ghost" onClick={dismiss}>
+          Not now
+        </button>
+      </div>
+      <button type="button" className="save-card-close" aria-label="Dismiss" onClick={dismiss}>
+        <IconX size={15} />
+      </button>
+    </section>
+  );
+}
+
+function Dashboard({ user, route }: { user: AuthUser | null; route: Route }): React.ReactElement {
   const [me, setMe] = useState<Me | null>(null);
 
   const load = useCallback(async () => {
@@ -152,14 +213,22 @@ function Dashboard({ user, route }: { user: AuthUser; route: Route }): React.Rea
               <Logo /> Limitly
             </span>
             <div className="dash-actions">
-              <span className="muted small dash-user-email" title={user.email}>{user.email}</span>
-              <LogoutButton className="btn btn-ghost" />
+              {user ? (
+                <>
+                  <span className="muted small dash-user-email" title={user.email}>{user.email}</span>
+                  <LogoutButton className="btn btn-ghost" />
+                </>
+              ) : (
+                <Link to="/login" className="btn btn-ghost">
+                  Log in
+                </Link>
+              )}
             </div>
           </div>
         </header>
         <main className="dash-main">
           <section className="connect-step">
-            <span className="step-tag">Step 2 of 2</span>
+            {user && <span className="step-tag">Step 2 of 2</span>}
             <h1>Connect your Claude account</h1>
             <p className="muted">
               Limitly reads your 5-hour and weekly usage through Claude's official sign-in. Read-only, encrypted at rest,
@@ -178,6 +247,7 @@ function Dashboard({ user, route }: { user: AuthUser; route: Route }): React.Rea
       <Toaster />
       <AppHeader me={me} user={user} route={route} onAccountsChanged={load} />
       <main className="dash-main">
+        {!user && route === "/dashboard" && <SaveAccountCard />}
         {route === "/dashboard" && <Overview key={me.accountId} me={me} tz={tz} reload={load} />}
         {route === "/autopilot" && <AutopilotPage onChange={load} />}
         {route === "/history" && <HistoryPage tz={tz} />}
@@ -220,7 +290,7 @@ function AppHeader({
   onAccountsChanged,
 }: {
   me: Me;
-  user: AuthUser;
+  user: AuthUser | null;
   route: Route;
   onAccountsChanged: () => void;
 }) {
@@ -309,12 +379,26 @@ function AppHeader({
                   </button>
                 )}
                 <div className="menu-sep" />
-                <div className="menu-label menu-user" title={user.email}>
-                  {user.email}
-                </div>
-                <LogoutButton className="menu-item">
-                  <IconLogOut size={15} /> Log out
-                </LogoutButton>
+                {user ? (
+                  <>
+                    <div className="menu-label menu-user" title={user.email}>
+                      {user.email}
+                    </div>
+                    <LogoutButton className="menu-item">
+                      <IconLogOut size={15} /> Log out
+                    </LogoutButton>
+                  </>
+                ) : (
+                  <>
+                    <div className="menu-label menu-user">Guest session · this browser only</div>
+                    <Link to="/signup" className="menu-item">
+                      Save account (email + password)
+                    </Link>
+                    <Link to="/login" className="menu-item">
+                      Log in
+                    </Link>
+                  </>
+                )}
               </div>
             )}
           </div>
