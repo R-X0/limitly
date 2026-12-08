@@ -1048,7 +1048,10 @@ app.post("/api/track/event", async (req, res) => {
   try {
     const name = typeof req.body?.name === "string" ? req.body.name.slice(0, 50) : null;
     if (!name || !/^[a-z_]+$/.test(name)) return res.status(400).json({ error: "bad event" });
-    let sid = (req as any).analyticsSessionId as string | undefined;
+    // beacons skip the page-view middleware, so read the session cookie directly
+    const cookieHeader = String(req.headers.cookie ?? "");
+    const m = cookieHeader.match(/cu_sid=([a-f0-9]{32})/);
+    const sid = ((req as any).analyticsSessionId as string | undefined) ?? (m ? m[1] : undefined);
     await store.recordAnalyticsEvent({
       path: `event:${name}`,
       referrer: req.headers.referer ?? null,

@@ -604,7 +604,7 @@ export function Landing(): React.ReactElement {
             <li><IconCheck size={16} /> <strong>Every limit, live</strong> — 5-hour + weekly, one glance</li>
             <li><IconCheck size={16} /> <strong>Drain detector</strong> — see what's really eating it</li>
             <li><IconCheck size={16} /> <strong>Nudged before you lose it</strong> — alerts at 75% &amp; 90%</li>
-            <li><IconCheck size={16} /> <strong>Free forever</strong> — one click, no card, no signup</li>
+            <li><IconCheck size={16} /> <strong>Free forever</strong> — email + password, no card</li>
           </ul>
           <div className="hero-mock-wrap">
             <div className="hero-glow" aria-hidden="true" />
