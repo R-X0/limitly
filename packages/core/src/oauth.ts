@@ -92,6 +92,8 @@ export async function refreshTokens(opts: {
   refresh_token: string;
   client_id?: string;
   fetchImpl?: FetchLike;
+  /** Requested access-token lifetime in seconds (e.g. 31536000 = Claude Code setup-token's 1 year). Anthropic may ignore it. */
+  expires_in?: number;
 }): Promise<OAuthTokens> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const res = await fetchImpl(TOKEN_URL, {
@@ -102,6 +104,7 @@ export async function refreshTokens(opts: {
       grant_type: "refresh_token",
       client_id: opts.client_id ?? DEFAULT_CLIENT_ID,
       refresh_token: opts.refresh_token,
+      ...(opts.expires_in ? { expires_in: opts.expires_in } : {}),
     }),
   });
   if (!res.ok) throw new Error(`token refresh failed: ${res.status} ${await res.text()}`);

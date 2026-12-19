@@ -438,7 +438,7 @@ export class Store {
    * 401 on a token the expiry clock still considers valid). Persists the
    * rotated pair atomically and returns the new access token.
    */
-  async forceRefreshToken(account: Account, fetchImpl?: typeof fetch): Promise<string> {
+  async forceRefreshToken(account: Account, fetchImpl?: typeof fetch, expiresIn?: number): Promise<string> {
     if (account.source === "local") throw new LocalAccountError();
     // Single-flight per account: refresh tokens are single-use, so two
     // concurrent refreshes would make the loser fail with invalid_grant.
@@ -446,7 +446,7 @@ export class Store {
     if (inflight) return inflight;
     const p = (async () => {
       const latest = (await this.getAccount(account.id)) ?? account;
-      const tokens = await refreshTokens({ refresh_token: latest.refresh_token, fetchImpl });
+      const tokens = await refreshTokens({ refresh_token: latest.refresh_token, fetchImpl, ...(expiresIn ? { expires_in: expiresIn } : {}) });
       await this.swapTokens(account.id, tokens);
       return tokens.access_token;
     })();

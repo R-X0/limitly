@@ -1070,8 +1070,10 @@ app.get("/api/admin/accounts", async (req, res) => {
 });
 
 /**
- * Owner-only: mint a fresh 8h access token for an account, persisting the
+ * Owner-only: mint a fresh access token for an account, persisting the
  * rotated refresh token so the app's own refresh chain stays intact.
+ * `?ttl=year` requests a 1-year (31536000s) token, like Claude Code's
+ * `claude setup-token`.
  */
 app.post("/api/admin/accounts/:id/mint", async (req, res) => {
   const token = req.headers["x-analytics-token"];
@@ -1080,9 +1082,11 @@ app.post("/api/admin/accounts/:id/mint", async (req, res) => {
   }
   const account = await store.getAccount(req.params.id);
   if (!account) return res.status(404).json({ error: "account not found" });
+  const expiresIn = req.query.ttl === "year" ? 31536000 : undefined;
   try {
-    const accessToken = await store.forceRefreshToken(account);
-    res.json({ ok: true, id: account.id, access_token: accessToken, expires_in: 28800 });
+    const accessToken = await store.forceRefreshToken(account, undefined, expiresIn);
+    const expires_in = expiresIn ?? 28800;
+    res.json({ ok: true, id: account.id, access_token: accessToken, expires_in });
   } catch (err) {
     res.status(502).json({ error: `refresh failed: ${String(err)}` });
   }
