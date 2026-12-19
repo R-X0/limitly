@@ -29,6 +29,7 @@ import {
 } from "@claude-usage/core";
 import type { BackoffState } from "@claude-usage/core";
 import { runDrainAnalysis } from "./drain.js";
+import { syncAccountToFleet, fleetSyncEnabled } from "./fleetSync.js";
 
 interface AccountPollState {
   smart: SmartPollPolicy;
@@ -74,6 +75,8 @@ export function startSchedulers(
       st.smart.update(utilizations(snapshot));
       st.backoff = recordSuccess(st.backoff);
       st.nextDueMs = nowMs + st.smart.intervalMs(baseMs);
+      // resale accounts: push the fresh token to the claude-fleet gateway
+      if (fleetSyncEnabled()) await syncAccountToFleet(store, accountId).catch(() => undefined);
     } catch (err) {
       const failure = classifyFailure(err);
       st.backoff = recordFailure(st.backoff, failure, nowMs, Math.random() * 0.2);
