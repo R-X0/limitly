@@ -19,11 +19,13 @@ function expiryIso(tokens: OAuthTokens): string {
 export interface Account {
   id: string;
   org_id: string | null;
+  org_name: string | null;
   display_name: string | null;
   access_token: string;
   refresh_token: string;
   access_token_expires_at: string | null;
   api_key: string;
+  share_token: string | null;
   window_schedule_hour: number | null; // local hour (0-23) to fire the window-start ping
   window_fired_for: string | null; // date the ping last fired for
   created_at: string;
@@ -76,6 +78,11 @@ export class Store {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
+    // v2 columns on pre-existing DBs (CREATE TABLE IF NOT EXISTS doesn't alter).
+    const cols = this.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "org_name")) this.db.exec("ALTER TABLE accounts ADD COLUMN org_name TEXT");
+    if (!cols.some((c) => c.name === "share_token")) this.db.exec("ALTER TABLE accounts ADD COLUMN share_token TEXT");
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_share_token ON accounts(share_token) WHERE share_token IS NOT NULL");
   }
 
   close(): void {
@@ -96,11 +103,25 @@ export class Store {
     return this.getAccount(id)!;
   }
 
-  /** Fill in identity learned after connect (profile lookup): email + org uuid. */
-  updateIdentity(id: string, displayName: string | null, orgId: string | null): void {
+  /** Fill in identity learned after connect (profile lookup): email + org uuid/name. */
+  updateIdentity(id: string, displayName: string | null, orgId: string | null, orgName: string | null = null): void {
     this.db
-      .prepare(`UPDATE accounts SET display_name = COALESCE(?, display_name), org_id = COALESCE(?, org_id) WHERE id = ?`)
-      .run(displayName, orgId, id);
+      .prepare(`UPDATE accounts SET display_name = COALESCE(?, display_name), org_id = COALESCE(?, org_id), org_name = COALESCE(?, org_name) WHERE id = ?`)
+      .run(displayName, orgId, orgName, id);
+  }
+
+  /** Read-only public share token for one seat (created on first use). */
+  ensureShareToken(id: string): string | null {
+    const acc = this.getAccount(id);
+    if (!acc) return null;
+    if (acc.share_token) return acc.share_token;
+    const token = randomBytes(16).toString("hex");
+    this.db.prepare("UPDATE accounts SET share_token = ? WHERE id = ?").run(token, id);
+    return token;
+  }
+
+  getAccountByShareToken(token: string): Account | null {
+    return (this.db.prepare("SELECT * FROM accounts WHERE share_token = ?").get(token) as Account) ?? null;
   }
 
   getAccount(id: string): Account | null {

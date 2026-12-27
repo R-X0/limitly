@@ -36,6 +36,7 @@
   <span class="muted">(no key needed if the server has no TEAM_ADMIN_KEY)</span>
 </div>
 <div id="summary" class="muted"></div>
+<p class="muted">Members log in at <a href="/login">/login</a> with their personal key · share links are read-only, no login needed.</p>
 <div id="root"></div>
 <script>
 const $ = (s) => document.querySelector(s);
@@ -61,7 +62,7 @@ async function load() {
   const data = await res.json();
   const orgs = new Map();
   for (const seat of data.seats) {
-    const org = seat.org_id || "personal / ungrouped";
+    const org = seat.org_name || seat.org_id || "personal / ungrouped";
     if (!orgs.has(org)) orgs.set(org, []);
     orgs.get(org).push(seat);
   }
@@ -101,7 +102,20 @@ function seatCard(s) {
     ${bar(weekly?.pct, weekly?.pct >= 0.85 ? "bad" : "")}
     ${models}${strip}
     ${s.health?.lastError ? `<div class="muted">⚠️ ${esc(s.health.lastError.kind)}: ${esc(s.health.lastError.message).slice(0, 140)}</div>` : ""}
+    <div style="margin-top:.5rem">
+      <button onclick="shareSeat('${s.id}', this)">${s.share_token ? "copy share link" : "create share link"}</button>
+      <span class="muted" id="share-${s.id}"></span>
+    </div>
   </div>`;
+}
+
+async function shareSeat(id, btn) {
+  const res = await fetch(`/api/seats/${id}/share` + (key ? `?key=${encodeURIComponent(key)}` : ""), { method: "POST" });
+  const d = await res.json();
+  if (!d.share_url) return;
+  try { await navigator.clipboard.writeText(d.share_url); } catch { /* clipboard perms */ }
+  document.getElementById(`share-${id}`).textContent = ` ${d.share_url} (copied)`;
+  btn.textContent = "copy share link";
 }
 
 load();

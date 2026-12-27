@@ -152,7 +152,7 @@ app.post("/auth/callback", async (req, res) => {
     // seats by company. Never blocks or breaks the connect flow on failure.
     try {
       const profile = await fetchProfile({ access_token: tokens.access_token });
-      if (profile) store.updateIdentity(account.id, profile.email ?? profile.displayName, profile.organizationUuid);
+      if (profile) store.updateIdentity(account.id, profile.email ?? profile.displayName, profile.organizationUuid, profile.organizationName);
     } catch { /* identity is cosmetic */ }
     res.setHeader("set-cookie", `cu_session=${sign(account.id)}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
     if (req.query.format === "json") {
@@ -271,6 +271,8 @@ app.get("/api/team", (req, res) => {
       id: a.id,
       display_name: a.display_name,
       org_id: a.org_id,
+      org_name: a.org_name,
+      share_token: a.share_token,
       connected_at: a.created_at,
       window_schedule_hour: a.window_schedule_hour,
       health,
@@ -328,6 +330,39 @@ app.get("/privacy", (_req, res) =>
 
 
 app.get("/team", (_req, res) => res.sendFile(path.join(__dirname, "..", "..", "public", "team.html")));
+
+// ---- seat login + read-only share links ----
+// A seat's personal login = the CLI/api key shown at connect time. This gives
+// each team member a real login to their own dashboard without any admin key.
+app.post("/api/seat-login", (req, res) => {
+  const key = String(req.body?.api_key ?? "").trim();
+  const account = key ? store.getAccountByKey(key) : null;
+  if (!account) return res.status(401).json({ error: "unknown key — use the key shown when you connected" });
+  res.setHeader("set-cookie", `cu_session=${sign(account.id)}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
+  res.json({ ok: true, account_id: account.id });
+});
+app.get("/login", (_req, res) => res.sendFile(path.join(__dirname, "..", "..", "public", "login.html")));
+
+// Admin mints (once) a read-only public link per seat; recipients need no login.
+app.post("/api/seats/:id/share", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "admin key required" });
+  const token = store.ensureShareToken(String(req.params.id));
+  if (!token) return res.status(404).json({ error: "unknown seat" });
+  res.json({ ok: true, share_url: `${BASE_URL}/share/${token}` });
+});
+app.get("/share/:token", (_req, res) => res.sendFile(path.join(__dirname, "..", "..", "public", "share.html")));
+app.get("/api/share/:token", (req, res) => {
+  const account = store.getAccountByShareToken(String(req.params.token));
+  if (!account) return res.status(404).json({ error: "unknown share link" });
+  const snapshot = store.latestSnapshot(account.id);
+  // Read-only subset: no tokens, no api_key, no health internals beyond last poll.
+  res.json({
+    display_name: account.display_name,
+    org_name: account.org_name,
+    snapshot,
+    health: { lastSuccessAt: getAccountHealth(account.id).lastSuccessAt },
+  });
+});
 
 app.get("*", (_req, res) => res.sendFile(path.join(__dirname, "..", "..", "public", "index.html")));
 

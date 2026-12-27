@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shared usage — Claude Usage</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 56ch; margin: 3rem auto; padding: 0 1rem; }
+  .card { border: 1px solid #9994; border-radius: 10px; padding: 1.2rem; margin-top: 1rem; }
+  .bar { height: 10px; background: #9993; border-radius: 5px; overflow: hidden; margin: .4rem 0 .8rem; }
+  .bar > div { height: 100%; background: #4a90d9; }
+  .bar.amber > div { background: #d9a04a; }
+  .muted { color: #888; font-size: .85em; }
+  table { border-collapse: collapse; }
+  td { padding: 0 .8rem 0 0; }
+</style>
+</head>
+<body>
+<h1 id="who">Shared Claude usage</h1>
+<p class="muted">Read-only view · auto-refreshes every minute · no login needed</p>
+<div id="root" class="card">Loading…</div>
+<script>
+const token = location.pathname.split("/").pop();
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const pct = (v) => (v === null || v === undefined ? "?" : Math.round(v * 100) + "%");
+function countdown(min) {
+  if (min == null) return "";
+  if (min <= 0) return "resetting…";
+  const h = Math.floor(min / 60), m = Math.floor(min % 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+function bar(p, amber) {
+  const v = p == null ? 0 : Math.min(1, p);
+  return `<div class="bar ${amber ? "amber" : ""}"><div style="width:${v * 100}%"></div></div>`;
+}
+async function load() {
+  const res = await fetch(`/api/share/${token}`);
+  if (!res.ok) { document.getElementById("root").textContent = "Share link not found."; return; }
+  const d = await res.json();
+  document.getElementById("who").textContent = d.display_name || "Shared Claude usage";
+  const s = d.snapshot;
+  if (!s) { document.getElementById("root").textContent = "No usage data yet."; return; }
+  const five = s.fiveHour;
+  document.getElementById("root").innerHTML = `
+    <h3>5-hour window</h3>
+    ${bar(five?.pct, s.useItOrLoseIt)}
+    <p><strong>${pct(five?.pct)}</strong>${five ? ` · resets in ${countdown(five.minutesToReset)}` : ""}</p>
+    ${s.burnRateEta ? `<p class="muted">At this pace: empty ~${new Date(s.burnRateEta).toLocaleTimeString()}</p>` : ""}
+    <h3>Weekly</h3>
+    ${bar(s.weekly?.pct)}
+    <p><strong>${pct(s.weekly?.pct)}</strong></p>
+    ${five?.perModel?.length ? `<table>${five.perModel.map((m) => `<tr><td>${esc(m.model)}</td><td>${m.count}</td></tr>`).join("")}</table>` : ""}
+    <p class="muted">Last updated ${new Date(s.fetchedAt).toLocaleString()}</p>`;
+}
+load();
+setInterval(load, 60_000);
+</script>
+</body>
+</html>

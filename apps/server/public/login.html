@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Log in — Claude Usage</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 46ch; margin: 4rem auto; padding: 0 1rem; }
+  input, button { font: inherit; padding: .5rem; width: 100%; box-sizing: border-box; }
+  button { margin-top: .6rem; }
+  .muted { color: #888; font-size: .9em; }
+  #err { color: #c00; }
+</style>
+</head>
+<body>
+<h1>Your usage dashboard</h1>
+<p class="muted">Paste the personal key you were shown when you connected Claude
+(also usable with the <code>claude-usage</code> CLI). Team admins use <a href="/team">/team</a>.</p>
+<form id="f">
+  <input id="key" type="password" placeholder="your personal key" autofocus autocomplete="off">
+  <button type="submit">Log in</button>
+</form>
+<p id="err"></p>
+<script>
+document.getElementById("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await fetch("/api/seat-login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ api_key: document.getElementById("key").value }),
+  });
+  if (res.ok) location.href = "/";
+  else document.getElementById("err").textContent = (await res.json()).error || "login failed";
+});
+</script>
+</body>
+</html>
