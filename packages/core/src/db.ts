@@ -8,6 +8,14 @@ import { refreshTokens } from "./oauth";
 import type { OAuthTokens, RawUsage, UsageSnapshot } from "./types";
 import { parseUsage } from "./usage";
 
+/** Anthropic OAuth access tokens live ~8h (expires_in 28800). When the token
+ *  response omits expires_in we assume 8h rather than NULL — a NULL expiry used
+ *  to mean "never refresh proactively", so tokens only healed after a 401. */
+function expiryIso(tokens: OAuthTokens): string {
+  const seconds = typeof tokens.expires_in === "number" && tokens.expires_in > 0 ? tokens.expires_in : 28800;
+  return new Date(Date.now() + seconds * 1000).toISOString();
+}
+
 export interface Account {
   id: string;
   org_id: string | null;
@@ -77,10 +85,8 @@ export class Store {
   createAccount(tokens: OAuthTokens, displayName: string | null, orgId: string | null): Account {
     const id = randomBytes(8).toString("hex");
     const apiKey = randomBytes(24).toString("hex");
-    const expiresAt =
-      typeof tokens.expires_in === "number"
-        ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
-        : null;
+    const expiresAt = expiryIso(tokens);
+
     this.db
       .prepare(
         `INSERT INTO accounts (id, org_id, display_name, access_token, refresh_token, access_token_expires_at, api_key)
@@ -88,6 +94,13 @@ export class Store {
       )
       .run(id, orgId, displayName, tokens.access_token, tokens.refresh_token, expiresAt, apiKey);
     return this.getAccount(id)!;
+  }
+
+  /** Fill in identity learned after connect (profile lookup): email + org uuid. */
+  updateIdentity(id: string, displayName: string | null, orgId: string | null): void {
+    this.db
+      .prepare(`UPDATE accounts SET display_name = COALESCE(?, display_name), org_id = COALESCE(?, org_id) WHERE id = ?`)
+      .run(displayName, orgId, id);
   }
 
   getAccount(id: string): Account | null {
@@ -104,18 +117,15 @@ export class Store {
 
   /** Atomically swap in a rotated token pair (never lose the new refresh_token). */
   private swapTokens(id: string, tokens: OAuthTokens): void {
-    const txn = this.db.transaction((accountId: string, t: OAuthTokens) => {
-      const expiresAt =
-        typeof t.expires_in === "number"
-          ? new Date(Date.now() + t.expires_in * 1000).toISOString()
-          : null;
+    const expiresAt = expiryIso(tokens);
+    const txn = this.db.transaction((accountId: string, t: OAuthTokens, exp: string) => {
       this.db
         .prepare(
           `UPDATE accounts SET access_token = ?, refresh_token = ?, access_token_expires_at = ? WHERE id = ?`
         )
-        .run(t.access_token, t.refresh_token, expiresAt, accountId);
+        .run(t.access_token, t.refresh_token, exp, accountId);
     });
-    txn(id, tokens);
+    txn(id, tokens, expiresAt);
   }
 
   /**
@@ -123,9 +133,13 @@ export class Store {
    * the rotated refresh token atomically) when expired or close to expiry.
    */
   async getValidAccessToken(account: Account, fetchImpl?: typeof fetch): Promise<string> {
-    const expired =
-      account.access_token_expires_at !== null &&
-      new Date(account.access_token_expires_at).getTime() - Date.now() < 60_000;
+    // 5-minute margin (was 60s): access tokens live ~8h, and a poll that starts
+    // just before expiry can 401 mid-flight otherwise. An unknown expiry
+    // (expires_at NULL from legacy rows) also forces a refresh.
+    const expiresMs = account.access_token_expires_at !== null
+      ? new Date(account.access_token_expires_at).getTime()
+      : 0;
+    const expired = expiresMs - Date.now() < 300_000;
     if (!expired) return account.access_token;
     return this.forceRefreshToken(account, fetchImpl);
   }
@@ -145,6 +159,11 @@ export class Store {
     this.db
       .prepare("INSERT OR REPLACE INTO usage_snapshots (account_id, fetched_at, data) VALUES (?, ?, ?)")
       .run(accountId, snapshot.fetchedAt, JSON.stringify(snapshot));
+    // Retention: snapshots are per-account history for the lookback/team views;
+    // 35 days covers the 7/30-day analytics without unbounded growth.
+    this.db
+      .prepare("DELETE FROM usage_snapshots WHERE account_id = ? AND fetched_at < ?")
+      .run(accountId, new Date(Date.now() - 35 * 86400_000).toISOString());
   }
 
   latestSnapshot(accountId: string): UsageSnapshot | null {

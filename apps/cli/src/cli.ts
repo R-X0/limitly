@@ -18,10 +18,12 @@ import os from "node:os";
 import {
   buildAuthorizeUrl,
   exchangeCode,
+  refreshTokens,
   generatePkce,
   fetchUsage,
   parseUsage,
   statusline,
+  UsageFetchError,
 } from "@claude-usage/core";
 import type { RawUsage } from "@claude-usage/core";
 
@@ -55,14 +57,32 @@ async function cmdStatuslineServer(): Promise<boolean> {
   return true;
 }
 
-/** Print one line using the locally cached token (direct API). */
-async function cmdStatuslineLocal(): Promise<void> {
+/** Fetch usage with the local cache, refreshing (and persisting the rotated
+ *  single-use refresh token) on a 401/403. Previously a stale local token just
+ *  failed until the user re-ran `login` — the cache had no expiry or refresh. */
+async function fetchUsageLocal(): Promise<RawUsage> {
   const cache = loadCache();
   if (!cache) {
     console.error("claude-usage: no local login and no CLAUDE_USAGE_SERVER/KEY set. Run `claude-usage login`.");
     process.exit(1);
   }
-  const raw: RawUsage = await fetchUsage({ access_token: cache.access_token });
+  try {
+    return await fetchUsage({ access_token: cache.access_token });
+  } catch (err) {
+    if (!(err instanceof UsageFetchError) || err.kind !== "auth") throw err;
+    const rotated = await refreshTokens({ refresh_token: cache.refresh_token });
+    writeFileSync(
+      CONFIG_PATH,
+      JSON.stringify({ access_token: rotated.access_token, refresh_token: rotated.refresh_token }, null, 2),
+      { mode: 0o600 }
+    );
+    return fetchUsage({ access_token: rotated.access_token });
+  }
+}
+
+/** Print one line using the locally cached token (direct API). */
+async function cmdStatuslineLocal(): Promise<void> {
+  const raw = await fetchUsageLocal();
   const snapshot = parseUsage(raw);
   console.log(statusline(snapshot));
 }
@@ -105,12 +125,7 @@ async function cmdLogin(): Promise<void> {
 }
 
 async function cmdMe(): Promise<void> {
-  const cache = loadCache();
-  if (!cache) {
-    console.error("claude-usage: run `claude-usage login` first.");
-    process.exit(1);
-  }
-  const raw = await fetchUsage({ access_token: cache.access_token });
+  const raw = await fetchUsageLocal();
   console.log(JSON.stringify(parseUsage(raw), null, 2));
 }
 

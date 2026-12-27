@@ -24,6 +24,9 @@ import {
   generatePkce,
   DEFAULT_REDIRECT_URI,
   fetchUsage,
+  fetchProfile,
+  seatAdvice,
+  modelCategory,
   statusline,
   detectReset,
   startWindow,
@@ -43,7 +46,18 @@ const REDIRECT_URI = process.env.OAUTH_REDIRECT_URI ?? DEFAULT_REDIRECT_URI;
 const store = new Store(DATABASE_PATH);
 
 // In-memory PKCE state (code_verifier ↔ state). Single-process is fine for v1.
-const pendingFlows = new Map<string, { code_verifier: string; redirect_uri: string }>();
+// Entries expire after 15 minutes so abandoned connects don't grow the map forever.
+const pendingFlows = new Map<string, { code_verifier: string; redirect_uri: string; createdAt: number }>();
+const FLOW_TTL_MS = 15 * 60_000;
+
+// Team dashboard admin key: when set, the multi-account/team endpoints require it
+// (?key= or x-admin-key header). When unset, preserve the original open behavior.
+const TEAM_ADMIN_KEY = process.env.TEAM_ADMIN_KEY ?? "";
+function teamAuthed(req: express.Request): boolean {
+  if (!TEAM_ADMIN_KEY) return true;
+  const key = String(req.query.key ?? req.headers["x-admin-key"] ?? "");
+  return key === TEAM_ADMIN_KEY;
+}
 
 // Trivial signed-cookie session: cookie value "<accountId>.<hmac>".
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -82,9 +96,11 @@ app.use((req, _res, next) => {
 // platform.claude.com/oauth/code/callback. That code is POSTed back to
 // /auth/callback and exchanged for tokens.
 app.get("/auth/connect", (req, res) => {
+  const now = Date.now();
+  for (const [k, v] of pendingFlows) if (now - v.createdAt > FLOW_TTL_MS) pendingFlows.delete(k);
   const state = randomBytes(16).toString("hex");
   const pkce = generatePkce();
-  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI });
+  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI, createdAt: now });
   const authorizeUrl = buildAuthorizeUrl({ code_challenge: pkce.code_challenge, state, redirect_uri: REDIRECT_URI });
   // JSON mode: the dashboard fetches this, opens the authorize URL in a NEW
   // tab itself, and shows the paste-code form inline. HTML mode is the
@@ -132,6 +148,12 @@ app.post("/auth/callback", async (req, res) => {
       redirect_uri: flow.redirect_uri,
     });
     const account = store.createAccount(tokens, null, null);
+    // Best-effort identity: email + org uuid, so the team dashboard can group
+    // seats by company. Never blocks or breaks the connect flow on failure.
+    try {
+      const profile = await fetchProfile({ access_token: tokens.access_token });
+      if (profile) store.updateIdentity(account.id, profile.email ?? profile.displayName, profile.organizationUuid);
+    } catch { /* identity is cosmetic */ }
     res.setHeader("set-cookie", `cu_session=${sign(account.id)}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
     if (req.query.format === "json") {
       // Dashboard inline flow: the page is already showing the paste form.
@@ -182,6 +204,7 @@ app.get("/api/me", (req, res) => {
 
 // ---- multi-account: list connected accounts + switch the browser session ----
 app.get("/api/accounts", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "admin key required" });
   const id = (req as any).sessionAccountId as string | undefined;
   res.json({
     accounts: store.listAccounts().map((a) => ({
@@ -194,6 +217,7 @@ app.get("/api/accounts", (req, res) => {
 });
 
 app.post("/api/switch", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "admin key required" });
   const id = String(req.body?.account_id ?? req.query.account_id ?? "");
   const account = store.getAccount(id);
   if (!account) return res.status(404).json({ error: "unknown account" });
@@ -234,6 +258,52 @@ app.get("/api/statusline", async (req, res) => {
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 
+// ---- team / company dashboard ----
+// One JSON payload for the whole company: every seat with its latest usage,
+// health, per-model task categorization, and rule-based management advice.
+// /team (public/team.html) renders it, grouped by org_id.
+app.get("/api/team", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "admin key required" });
+  const seats = store.listAccounts().map((a) => {
+    const snapshot = store.latestSnapshot(a.id);
+    const health = getAccountHealth(a.id);
+    return {
+      id: a.id,
+      display_name: a.display_name,
+      org_id: a.org_id,
+      connected_at: a.created_at,
+      window_schedule_hour: a.window_schedule_hour,
+      health,
+      advice: seatAdvice({ snapshot, lastErrorKind: health.lastError?.kind ?? null }),
+      snapshot: snapshot
+        ? {
+            fetchedAt: snapshot.fetchedAt,
+            fiveHour: snapshot.fiveHour
+              ? {
+                  used: snapshot.fiveHour.used,
+                  limit: snapshot.fiveHour.limit,
+                  pct: snapshot.fiveHour.pct,
+                  resetsAt: snapshot.fiveHour.resetsAt,
+                  minutesToReset: snapshot.fiveHour.minutesToReset,
+                  perModel: snapshot.fiveHour.perModel.map((m) => ({ ...m, category: modelCategory(m.model) })),
+                }
+              : null,
+            weekly: snapshot.weekly,
+            burnRateEta: snapshot.burnRateEta,
+            useItOrLoseIt: snapshot.useItOrLoseIt,
+            recentWindows: snapshot.recentWindows.slice(0, 12).map((w) => ({
+              startedAt: w.startedAt,
+              pct: w.pct,
+              used: w.used,
+              limit: w.limit,
+            })),
+          }
+        : null,
+    };
+  });
+  res.json({ seats, generated_at: new Date().toISOString() });
+});
+
 app.get("/terms", (_req, res) =>
   res.send(
     `<html><body style="font-family:system-ui;max-width:60ch;margin:2rem auto">
@@ -256,6 +326,8 @@ app.get("/privacy", (_req, res) =>
   )
 );
 
+
+app.get("/team", (_req, res) => res.sendFile(path.join(__dirname, "..", "..", "public", "team.html")));
 
 app.get("*", (_req, res) => res.sendFile(path.join(__dirname, "..", "..", "public", "index.html")));
 
