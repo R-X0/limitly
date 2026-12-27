@@ -34,3 +34,14 @@ Summary line: total seats, org count, idle seats, seats needing attention.
   it before inviting a whole company, otherwise anyone can list/switch seats.
 - The fleet bridge (`FLEET-BRIDGE.md`) uses the same seat list; idle seats are
   the best candidates for quiet fleet routing.
+
+## Logins & sharing (who sees what)
+
+- **Admin (you / team lead):** `/team` with `TEAM_ADMIN_KEY` — every seat, all orgs.
+- **Members:** `/login` with the personal key shown at connect → their own
+  dashboard only (cookie session, 30 days). No admin key needed.
+- **Anyone with a share link:** admin clicks "create share link" on a seat card
+  → read-only `/share/<token>` page (5h/weekly/models, auto-refresh, no login).
+  Revoke by clearing the seat's `share_token` in the DB.
+- On Claude **Team/Enterprise plans** all seats share one org, so they appear
+  under the company's real org name automatically (fetched at connect).
