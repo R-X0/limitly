@@ -206,6 +206,7 @@ async function importAccounts() {
 async function syncOne(m) {
   const a = await db.prepare('SELECT id, refresh_token, access_token_expires_at FROM accounts WHERE id=?').get(m.limitly_id);
   if (!a) return console.error(`[sync] ${m.limitly_id}: limitly row gone`);
+  const myRefresh = dec(a.refresh_token);
 
   // 1. fleet's current refresh token (stock endpoint returns refreshToken for oauth rows)
   const t1 = await fleet(`/api/accounts/${m.fleet_id}/token`);
@@ -219,10 +220,10 @@ async function syncOne(m) {
   // A full-OAuth grant (sk-ant-ort01) on OUR side beats the fleet's stale setup
   // access token (sk-ant-oat01): re-key the fleet with it BEFORE deciding the
   // protocol, otherwise the fleet's revoked oat overwrites our fresh grant.
-  if (dec(a.refresh_token).startsWith('sk-ant-ort') && !t1.json.token.startsWith('sk-ant-ort') && !DRY) {
+  if (myRefresh.startsWith('sk-ant-ort') && !t1.json.token.startsWith('sk-ant-ort') && !DRY) {
     console.log(`[sync] ${m.limitly_id}: re-keying fleet with our full OAuth refresh token`);
     const rep = await fleet(`/api/accounts/${m.fleet_id}/replace-token`, {
-      method: 'POST', body: { access_token: dec(a.refresh_token) },
+      method: 'POST', body: { access_token: myRefresh },
     });
     if (rep.status !== 200) console.error(`[sync] ${m.limitly_id}: replace-token ${rep.status}: ${rep.json.error || ''}`);
     const t1b = await fleet(`/api/accounts/${m.fleet_id}/token`);
@@ -231,7 +232,7 @@ async function syncOne(m) {
   // Setup-token accounts (sk-ant-oat01-...): the fleet credential is ALREADY a
   // long-lived ACCESS token, not a refresh token. Using it in the refresh grant
   // returns invalid_grant. Just adopt it directly — no refresh dance needed.
-  if (t1.json.token.startsWith('sk-ant-oat') && !dec(a.refresh_token).startsWith('sk-ant-ort')) {
+  if (t1.json.token.startsWith('sk-ant-oat') && !myRefresh.startsWith('sk-ant-ort')) {
     const expiresAt = expiryIso(Date.now() + 180 * 86400_000);
     await setTokens(m.limitly_id, t1.json.token, t1.json.token, expiresAt);
     console.log(`[sync] ${m.limitly_id}: adopted setup token (long-lived access token)`);
