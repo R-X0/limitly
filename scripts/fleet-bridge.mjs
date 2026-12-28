@@ -61,6 +61,7 @@ async function fleet(path, opts = {}, retried = false) {
     ...opts,
     headers: { 'content-type': 'application/json', cookie, ...(opts.headers || {}) },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
+    signal: AbortSignal.timeout(30_000),
   });
   if (res.status === 401 && !retried) { await login(); return fleet(path, opts, true); }
   const text = await res.text();
@@ -82,6 +83,7 @@ async function anthropicRefresh(refreshToken) {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': 'claude-cli/2.1.322 (external, cli)' },
     body: JSON.stringify({ grant_type: 'refresh_token', client_id: CLIENT_ID, refresh_token: refreshToken }),
+    signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) throw new Error(`anthropic refresh failed: ${res.status} ${await res.text()}`);
   const j = await res.json();
@@ -116,63 +118,94 @@ async function importAccounts() {
      FROM accounts a LEFT JOIN fleet_bridge_map m ON m.limitly_id = a.id
      WHERE m.limitly_id IS NULL`).all();
   for (const a of rows) {
-    const name = `${PREFIX}-${a.id}`;
-    let { status, json } = await fleet('/api/accounts', {
-      method: 'POST',
-      body: {
-        name, token_type: 'oauth',
-        refresh_token: a.refresh_token,
-        access_token: a.access_token,
-        access_expires_at: a.access_token_expires_at,
-      },
-    });
-    if (status === 409 && json.existing?.id) {
-      console.log(`[import] ${name}: already in fleet as ${json.existing.name} (${json.existing.id}), replacing token`);
-      ({ status, json } = await fleet(`/api/accounts/${json.existing.id}/replace-token`, {
-        method: 'POST', body: { access_token: a.refresh_token },
-      }));
-    }
-    if (status >= 200 && status < 300 && json.id) {
-      if (!DRY) db.prepare('INSERT OR REPLACE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(a.id, json.id);
-      console.log(`[import] ${name} → fleet ${json.id}`);
-      // The fleet's exchange SPENT our original refresh token; adopt the fleet's
-      // current one right away so a limitly-side 401 refresh never uses the spent one.
-      const tok = await fleet(`/api/accounts/${json.id}/token`);
-      if (tok.status === 200 && tok.json.token && !DRY) {
-        db.prepare('UPDATE accounts SET refresh_token=? WHERE id=?').run(tok.json.token, a.id);
+    try {
+      const name = `${PREFIX}-${a.id}`;
+      if (DRY) { console.log(`[import][dry] ${name}`); continue; }
+      let { status, json } = await fleet('/api/accounts', {
+        method: 'POST',
+        body: {
+          name, token_type: 'oauth',
+          refresh_token: a.refresh_token,
+          access_token: a.access_token,
+          access_expires_at: a.access_token_expires_at,
+        },
+      });
+      let existingId = null;
+      if (status === 409 && json.existing?.id) {
+        existingId = json.existing.id;
+        console.log(`[import] ${name}: already in fleet as ${json.existing.name} (${existingId}), replacing token`);
+        ({ status, json } = await fleet(`/api/accounts/${existingId}/replace-token`, {
+          method: 'POST', body: { access_token: a.refresh_token },
+        }));
       }
-    } else {
-      console.error(`[import] ${name} FAILED ${status}: ${json.error || JSON.stringify(json).slice(0, 300)}`);
+      const fleetId = json.id ?? existingId;
+      if (status >= 200 && status < 300 && fleetId && json.ok !== false) {
+        db.prepare('INSERT OR REPLACE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(a.id, fleetId);
+        console.log(`[import] ${name} → fleet ${fleetId}`);
+        // The fleet's exchange SPENT our original refresh token; adopt the fleet's
+        // current one right away so a limitly-side 401 refresh never uses the spent one.
+        const tok = await fleet(`/api/accounts/${fleetId}/token`);
+        if (tok.status === 200 && tok.json.token) {
+          db.prepare('UPDATE accounts SET refresh_token=? WHERE id=?').run(tok.json.token, a.id);
+        } else {
+          console.error(`[import] ${name}: token readback ${tok.status} (next sync heals)`);
+        }
+      } else {
+        console.error(`[import] ${name} FAILED ${status}: ${json.error || JSON.stringify(json).slice(0, 300)}`);
+      }
+    } catch (e) {
+      console.error(`[import] ${PREFIX}-${a.id} threw:`, e.message || e);
     }
   }
   if (!rows.length) console.log('[import] nothing new');
 }
 
 async function syncOne(m) {
-  const a = db.prepare('SELECT id, access_token, access_token_expires_at FROM accounts WHERE id=?').get(m.limitly_id);
+  const a = db.prepare('SELECT id, refresh_token, access_token_expires_at FROM accounts WHERE id=?').get(m.limitly_id);
   if (!a) return console.error(`[sync] ${m.limitly_id}: limitly row gone`);
-  const expiresMs = a.access_token_expires_at ? Date.parse(a.access_token_expires_at) : 0;
-  if (expiresMs - Date.now() > MARGIN_MS) return; // still fresh, nothing to do
 
   // 1. fleet's current refresh token (stock endpoint returns refreshToken for oauth rows)
   const t1 = await fleet(`/api/accounts/${m.fleet_id}/token`);
   if (t1.status !== 200 || !t1.json.token) {
     return console.error(`[sync] ${m.limitly_id}: fleet token fetch ${t1.status}: ${t1.json.error || 'no token (archived? needs_reauth?)'}`);
   }
-  // 2. refresh ourselves → new access + new refresh
-  const fresh = await anthropicRefresh(t1.json.token);
+  // Adopt the fleet's refresh token whenever it drifted (fleet rotates on its own).
+  if (t1.json.token !== a.refresh_token && !DRY) {
+    db.prepare('UPDATE accounts SET refresh_token=? WHERE id=?').run(t1.json.token, m.limitly_id);
+  }
+  const expiresMs = a.access_token_expires_at ? Date.parse(a.access_token_expires_at) : 0;
+  if (expiresMs - Date.now() > MARGIN_MS) return; // still fresh, nothing to do
+  if (DRY) return console.log(`[sync][dry] ${m.limitly_id}: would refresh`);
+
+  // 2. refresh ourselves → new access + new refresh. If the fleet's token was
+  // spent by a previous failed run, fall back to our own stored one.
+  let fresh;
+  try {
+    fresh = await anthropicRefresh(t1.json.token);
+  } catch (e) {
+    if (a.refresh_token && a.refresh_token !== t1.json.token) {
+      console.error(`[sync] ${m.limitly_id}: fleet token spent (${e.message}), trying stored token`);
+      fresh = await anthropicRefresh(a.refresh_token);
+    } else throw e;
+  }
+  // Persist IMMEDIATELY: a crash before the next steps must never lose the
+  // only live refresh token.
+  const expiresAt = expiryIso(Date.now() + (typeof fresh.expires_in === 'number' ? fresh.expires_in * 1000 : 3600_000));
+  setTokens(a.id, fresh.access_token, fresh.refresh_token, expiresAt);
+
   // 3. hand the new refresh token back so the fleet stays the source of truth
   const rep = await fleet(`/api/accounts/${m.fleet_id}/replace-token`, {
     method: 'POST', body: { access_token: fresh.refresh_token },
   });
   if (rep.status !== 200 || rep.json.ok === false) {
-    console.error(`[sync] ${m.limitly_id}: replace-token ${rep.status}: ${rep.json.error || ''} (fleet will self-heal on next sync)`);
+    // Our DB already holds fresh.refresh_token (step 2), so nothing is lost;
+    // next sync retries the push (and falls back to it if the fleet's is spent).
+    console.error(`[sync] ${m.limitly_id}: replace-token ${rep.status}: ${rep.json.error || ''} (retry next sync)`);
   }
   // 4. read back the fleet's final refresh token (it rotated once more in step 3)
   const t2 = await fleet(`/api/accounts/${m.fleet_id}/token`);
   const finalRefresh = (t2.status === 200 && t2.json.token) || fresh.refresh_token;
   // 5. store: our access token from step 2 + the fleet's final refresh token
-  const expiresAt = expiryIso(Date.now() + (typeof fresh.expires_in === 'number' ? fresh.expires_in * 1000 : 3600_000));
   setTokens(a.id, fresh.access_token, finalRefresh, expiresAt);
   console.log(`[sync] ${m.limitly_id}: refreshed via fleet ${m.fleet_id}, access token expires ${expiresAt}`);
 }
@@ -191,8 +224,15 @@ async function once() {
   await syncTokens();
 }
 
-await once();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 if (LOOP) {
   console.log(`[loop] every ${SYNC_MINUTES} min`);
-  setInterval(() => once().catch((e) => console.error('[loop]', e)), SYNC_MINUTES * 60_000);
+  // Sequential loop: no overlapping runs (two runs must never spend the same
+  // single-use token), and a failed round never kills the process.
+  while (true) {
+    await once().catch((e) => console.error('[loop]', e));
+    await sleep(SYNC_MINUTES * 60_000);
+  }
+} else {
+  await once();
 }

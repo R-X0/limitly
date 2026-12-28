@@ -33,7 +33,7 @@ test("429 then success on same model = rescued", async () => {
   assert.equal(calls.length, 2);
 });
 
-test("exhausted opus bucket downshifts to haiku and succeeds", async () => {
+test("exhausted opus bucket downshifts to sonnet and succeeds", async () => {
   const { fetchImpl, calls } = mockFetch([
     { status: 429, body: { error: { type: "rate_limit_error" } } },
     { status: 529, body: { error: { type: "overloaded_error" } } },
@@ -41,8 +41,9 @@ test("exhausted opus bucket downshifts to haiku and succeeds", async () => {
   ]);
   const r = await rescueMessages({ access_token: "t", body: { model: "claude-opus-5-5", messages: [] }, fetchImpl });
   assert.equal(r.rescued, true);
-  assert.equal(r.modelServed, "claude-haiku-4-5");
-  assert.deepEqual(calls.map((c) => c.model), ["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5"]);
+  assert.equal(r.modelServed, "claude-sonnet-4-6");
+  // Opus tried twice (429, 529), then sonnet succeeds on its first try.
+  assert.deepEqual(calls.map((c) => c.model), ["claude-opus-5-5", "claude-opus-5-5", "claude-sonnet-4-6"]);
 });
 
 test("non-retryable 400 is final (no pointless retries)", async () => {
@@ -57,5 +58,5 @@ test("all models refused → ok:false, rescued:false, attempts logged", async ()
   const { fetchImpl } = mockFetch([{ status: 429, body: { error: { type: "rate_limit_error" } } }]);
   const r = await rescueMessages({ access_token: "t", body: { model: "claude-opus-5-5", messages: [] }, fetchImpl });
   assert.equal(r.ok, false);
-  assert.equal(r.attempts.length, 3);
+  assert.equal(r.attempts.length, 6); // 2 tries per model in the 3-model chain
 });
