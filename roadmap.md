@@ -8,7 +8,18 @@
 - [x] Window scheduler (start my 5h window at H:00)
 - [x] CLI statusline mode
 
-## v2 — planned
+## v2 (shipped 2026-12-02)
+- [x] **Settings** (per account, JSON document): timezone, workday, alert thresholds, quiet hours, webhook, lookback, retention
+- [x] **Autopilot**: plans 5-hour windows around the workday (e.g. 9-18 -> 06:00 / 11:00 / 16:00, 3 windows instead of 2), skips when a window is running, retries failures, DST-safe, activity log
+- [x] **Smart alerts**: 5h + weekly thresholds, use-it-or-lose-it, pace + weekly pace warnings, reset notice; deduped; Discord / Slack / JSON webhook delivery
+- [x] **Lookback analytics**: 7/14/30/90-day history, unused capacity, lockouts, weekday x hour heatmap, weekly trend, model mix, learned workday suggestion, CSV export
+- [x] **Multi-account** switcher (scoped to the browser's signed account list), CLI key rotation, self-serve data deletion
+
+## v2.x — next
+- Upsert accounts by Claude org/account id on reconnect (today a reconnect creates a second row)
+- Email delivery for alerts
+
+## v2 — original plan
 - **Streaks**: days-in-a-row you used your full 5h window before reset; "you left
   40% on the table 3 days running" nudges. Needs snapshot retention (already stored).
 - **Lookback analytics**: 7/30-day heat-map of window utilization, best hours to

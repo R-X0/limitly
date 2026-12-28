@@ -12,6 +12,7 @@ export async function startWindow(opts: {
 }): Promise<void> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const res = await fetchImpl(MESSAGES_URL, {
+      signal: AbortSignal.timeout(15_000),
     method: "POST",
     headers: {
       authorization: `Bearer ${opts.access_token}`,

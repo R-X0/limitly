@@ -69,6 +69,7 @@ export async function exchangeCode(opts: {
 }): Promise<OAuthTokens> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const res = await fetchImpl(TOKEN_URL, {
+      signal: AbortSignal.timeout(15_000),
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json", "user-agent": "claude-cli/2.1.322 (external, cli)" },
     body: JSON.stringify({
@@ -91,15 +92,19 @@ export async function refreshTokens(opts: {
   refresh_token: string;
   client_id?: string;
   fetchImpl?: FetchLike;
+  /** Requested access-token lifetime in seconds (e.g. 31536000 = Claude Code setup-token's 1 year). Anthropic may ignore it. */
+  expires_in?: number;
 }): Promise<OAuthTokens> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const res = await fetchImpl(TOKEN_URL, {
+      signal: AbortSignal.timeout(15_000),
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json", "user-agent": "claude-cli/2.1.322 (external, cli)" },
     body: JSON.stringify({
       grant_type: "refresh_token",
       client_id: opts.client_id ?? DEFAULT_CLIENT_ID,
       refresh_token: opts.refresh_token,
+      ...(opts.expires_in ? { expires_in: opts.expires_in } : {}),
     }),
   });
   if (!res.ok) throw new Error(`token refresh failed: ${res.status} ${await res.text()}`);

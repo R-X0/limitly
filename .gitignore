@@ -4,3 +4,9 @@ dist/
 data/
 .env
 .competitors/
+apps/server/public/app.js
+*.db
+*.db-wal
+*.db-shm
+.token-encryption-key*
+*.bak-*
