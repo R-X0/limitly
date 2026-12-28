@@ -180,6 +180,15 @@ async function syncOne(m) {
   if (t1.json.token !== a.refresh_token && !DRY) {
     db.prepare('UPDATE accounts SET refresh_token=? WHERE id=?').run(t1.json.token, m.limitly_id);
   }
+  // Setup-token accounts (sk-ant-oat01-...): the fleet credential is ALREADY a
+  // long-lived ACCESS token, not a refresh token. Using it in the refresh grant
+  // returns invalid_grant. Just adopt it directly — no refresh dance needed.
+  if (t1.json.token.startsWith('sk-ant-oat')) {
+    const expiresAt = expiryIso(Date.now() + 180 * 86400_000);
+    setTokens(m.limitly_id, t1.json.token, t1.json.token, expiresAt);
+    console.log(`[sync] ${m.limitly_id}: adopted setup token (long-lived access token)`);
+    return;
+  }
   const expiresMs = a.access_token_expires_at ? Date.parse(a.access_token_expires_at) : 0;
   if (expiresMs - Date.now() > MARGIN_MS) return; // still fresh, nothing to do
   if (DRY) return console.log(`[sync][dry] ${m.limitly_id}: would refresh`);
