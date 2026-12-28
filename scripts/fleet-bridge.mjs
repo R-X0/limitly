@@ -36,7 +36,14 @@
  *   node scripts/fleet-bridge.mjs           # import + sync once
  *   node scripts/fleet-bridge.mjs --loop    # every SYNC_MINUTES forever
  */
-import { DatabaseSync } from 'node:sqlite';
+// node:sqlite needs Node 22.5+; Railway's default Node 20 doesn't have it, so
+// fall back to better-sqlite3 (already a core dependency, same prepare/run API).
+let DatabaseSync;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  DatabaseSync = (await import('better-sqlite3')).default;
+}
 
 const FLEET = process.env.FLEET_BASE_URL?.replace(/\/+$/, '');
 const PASSWORD = process.env.FLEET_ADMIN_PASSWORD;
