@@ -400,6 +400,14 @@ app.get("/api/admin/export", (req, res) => {
   if (!teamAuthed(req)) return res.status(401).json({ error: "analytics access denied" });
   res.json({ exported_at: new Date().toISOString(), accounts: store.listAccounts() });
 });
+// Restore from that backup: preserves ids, personal keys, tokens, share links.
+app.post("/api/admin/import", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "analytics access denied" });
+  const accounts = req.body?.accounts;
+  if (!Array.isArray(accounts)) return res.status(400).json({ error: "accounts array required" });
+  store.importAccounts(accounts);
+  res.json({ ok: true, count: accounts.length });
+});
 
 // ---- team / company dashboard ----
 // One JSON payload for the whole company: every seat with its latest usage,

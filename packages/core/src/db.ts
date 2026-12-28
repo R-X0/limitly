@@ -134,6 +134,23 @@ export class Store {
       .run(displayName, orgId, orgName, id);
   }
 
+  /** Restore full account rows from /api/admin/export (ids and keys preserved). */
+  importAccounts(rows: Array<Record<string, unknown>>): void {
+    const stmt = this.db.prepare(`INSERT OR REPLACE INTO accounts
+      (id, org_id, org_name, display_name, access_token, refresh_token, access_token_expires_at, api_key, share_token, source, created_at)
+      VALUES (@id, @org_id, @org_name, @display_name, @access_token, @refresh_token, @access_token_expires_at, @api_key, @share_token, @source, @created_at)`);
+    const txn = this.db.transaction((rows2: Array<Record<string, unknown>>) => {
+      for (const r of rows2) stmt.run({
+        id: r.id, org_id: r.org_id ?? null, org_name: r.org_name ?? null, display_name: r.display_name ?? null,
+        access_token: r.access_token, refresh_token: r.refresh_token,
+        access_token_expires_at: r.access_token_expires_at ?? null,
+        api_key: r.api_key, share_token: r.share_token ?? null, source: r.source ?? null,
+        created_at: r.created_at ?? new Date().toISOString(),
+      });
+    });
+    txn(rows);
+  }
+
   /** Find an already-connected account by identity (org uuid first, then email). */
   findByIdentity(email: string | null, orgId: string | null): Account | null {
     if (orgId) {
