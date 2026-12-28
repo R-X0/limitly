@@ -128,7 +128,7 @@ async function anthropicRefresh(refreshToken) {
 await db.exec(`CREATE TABLE IF NOT EXISTS fleet_bridge_map (
   limitly_id TEXT PRIMARY KEY,
   fleet_id TEXT NOT NULL,
-  imported_at TEXT NOT NULL DEFAULT (datetime('now'))
+  imported_at TEXT NOT NULL DEFAULT (${process.env.DATABASE_URL ? "now()::text" : "datetime('now')"})
 )`);
 
 // Seed mappings from prod's FLEET_SYNC_MAP env ("limitlyId=fleetAccId,...") so
