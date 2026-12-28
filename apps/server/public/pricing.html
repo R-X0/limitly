@@ -1,0 +1,84 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pricing — Limitly</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 960px; margin: 2.5rem auto; padding: 0 1rem; }
+  .plans { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-top: 1.5rem; }
+  .card { border: 1px solid #9994; border-radius: 12px; padding: 1.4rem; }
+  .price { font-size: 2.2rem; font-weight: 700; }
+  .muted { color: #888; }
+  input, button { font: inherit; padding: .55rem; }
+  button { cursor: pointer; }
+  #signup input { display: block; width: 100%; margin: .4rem 0; box-sizing: border-box; }
+  #out { white-space: pre-wrap; margin-top: 1rem; }
+</style>
+</head>
+<body>
+<h1>Limitly for teams</h1>
+<p class="muted">Every seat's 5-hour window and weekly cap in one dashboard. Free trial, no credit card up front.</p>
+<div class="plans">
+  <div class="card">
+    <h2>Personal</h2>
+    <div class="price">Free</div>
+    <ul>
+      <li>5-hour + weekly usage, reset countdowns</li>
+      <li>Burn-rate ETA and use-it-or-lose-it alerts</li>
+      <li>Statusline CLI</li>
+      <li>Refusal rescue (retry + model downshift)</li>
+    </ul>
+    <a href="/auth/connect">Connect Claude →</a>
+  </div>
+  <div class="card">
+    <h2>Team</h2>
+    <div class="price">$4<span class="muted" style="font-size:1rem">/seat/mo</span></div>
+    <p class="muted">14-day free trial · no card required</p>
+    <ul>
+      <li>Everything in Personal</li>
+      <li>Company dashboard: every seat, grouped by org</li>
+      <li>Per-model task categories and management advice</li>
+      <li>Member logins and read-only share links</li>
+      <li>Seat invites via one link</li>
+    </ul>
+    <form id="signup">
+      <input id="name" placeholder="company / team name" required>
+      <input id="email" type="email" placeholder="admin email">
+      <button type="submit">Start free trial</button>
+    </form>
+    <div id="out" class="muted"></div>
+  </div>
+  <div class="card">
+    <h2>Enterprise</h2>
+    <div class="price">Custom</div>
+    <ul>
+      <li>SSO / audit export via admin API</li>
+      <li>Custom seat counts and retention</li>
+      <li>Support and onboarding</li>
+    </ul>
+    <p class="muted">Contact us after starting a trial.</p>
+  </div>
+</div>
+<script>
+document.getElementById("signup").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const out = document.getElementById("out");
+  out.textContent = "Creating your workspace…";
+  const res = await fetch("/teams/signup", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: document.getElementById("name").value, admin_email: document.getElementById("email").value }),
+  });
+  const d = await res.json();
+  if (!res.ok) { out.textContent = d.error || "error"; return; }
+  out.innerHTML = `\nYour trial is live (ends ${new Date(d.trial_ends_at).toLocaleDateString()}).\n\n` +
+    `Admin dashboard: <a href="${d.admin_url}">${d.admin_url}</a>\n` +
+    `Admin key (save it): <code>${d.admin_key}</code>\n` +
+    `Invite your team with this one link: <a href="${d.invite_url}">${d.invite_url}</a>\n` +
+    `Each person opens it, connects Claude, and appears on your dashboard.`;
+});
+</script>
+</body>
+</html>

@@ -16,6 +16,16 @@ function expiryIso(tokens: OAuthTokens): string {
   return new Date(Date.now() + seconds * 1000).toISOString();
 }
 
+export interface Workspace {
+  id: string;
+  name: string;
+  admin_email: string | null;
+  admin_key: string;
+  trial_ends_at: string;
+  plan: string;
+  created_at: string;
+}
+
 export interface Account {
   id: string;
   org_id: string | null;
@@ -28,6 +38,8 @@ export interface Account {
   share_token: string | null;
   /** Where this seat came from (utm_source / referrer host at connect). */
   source: string | null;
+  /** Team workspace this seat belongs to (null = personal). */
+  workspace_id: string | null;
   window_schedule_hour: number | null; // local hour (0-23) to fire the window-start ping
   window_fired_for: string | null; // date the ping last fired for
   created_at: string;
@@ -100,12 +112,22 @@ export class Store {
         rescued INTEGER NOT NULL,    -- 1 when a refusal was retried into a success
         ok INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        admin_email TEXT,
+        admin_key TEXT NOT NULL UNIQUE,
+        trial_ends_at TEXT NOT NULL,
+        plan TEXT NOT NULL DEFAULT 'trialing',  -- trialing | active | past_due
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
     `);
     // v2 columns on pre-existing DBs (CREATE TABLE IF NOT EXISTS doesn't alter).
     const cols = this.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "org_name")) this.db.exec("ALTER TABLE accounts ADD COLUMN org_name TEXT");
     if (!cols.some((c) => c.name === "share_token")) this.db.exec("ALTER TABLE accounts ADD COLUMN share_token TEXT");
     if (!cols.some((c) => c.name === "source")) this.db.exec("ALTER TABLE accounts ADD COLUMN source TEXT");
+    if (!cols.some((c) => c.name === "workspace_id")) this.db.exec("ALTER TABLE accounts ADD COLUMN workspace_id TEXT");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_share_token ON accounts(share_token) WHERE share_token IS NOT NULL");
   }
 
@@ -149,6 +171,34 @@ export class Store {
       });
     });
     txn(rows);
+  }
+
+  // ---- team workspaces (enterprise: trial → $4/seat/mo) ----
+
+  createWorkspace(name: string, adminEmail: string | null, trialDays = 14): Workspace {
+    const id = randomBytes(8).toString("hex");
+    const adminKey = `wk_${randomBytes(18).toString("hex")}`;
+    const trialEnds = new Date(Date.now() + trialDays * 86400_000).toISOString();
+    this.db
+      .prepare("INSERT INTO workspaces (id, name, admin_email, admin_key, trial_ends_at) VALUES (?, ?, ?, ?, ?)")
+      .run(id, name, adminEmail, adminKey, trialEnds);
+    return this.getWorkspace(id)!;
+  }
+
+  getWorkspace(id: string): Workspace | null {
+    return (this.db.prepare("SELECT * FROM workspaces WHERE id = ?").get(id) as Workspace) ?? null;
+  }
+
+  getWorkspaceByKey(key: string): Workspace | null {
+    return (this.db.prepare("SELECT * FROM workspaces WHERE admin_key = ?").get(key) as Workspace) ?? null;
+  }
+
+  setAccountWorkspace(accountId: string, workspaceId: string | null): void {
+    this.db.prepare("UPDATE accounts SET workspace_id = ? WHERE id = ?").run(workspaceId, accountId);
+  }
+
+  setWorkspacePlan(id: string, plan: string): void {
+    this.db.prepare("UPDATE workspaces SET plan = ? WHERE id = ?").run(plan, id);
   }
 
   /** Find an already-connected account by identity (org uuid first, then email). */

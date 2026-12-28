@@ -49,7 +49,7 @@ const store = new Store(DATABASE_PATH);
 
 // In-memory PKCE state (code_verifier ↔ state). Single-process is fine for v1.
 // Entries expire after 15 minutes so abandoned connects don't grow the map forever.
-const pendingFlows = new Map<string, { code_verifier: string; redirect_uri: string; createdAt: number; source: string | null }>();
+const pendingFlows = new Map<string, { code_verifier: string; redirect_uri: string; createdAt: number; source: string | null; workspaceId: string | null }>();
 const FLOW_TTL_MS = 15 * 60_000;
 
 /** Attribution for the connect flow: explicit ?utm_source= wins, else referrer host. */
@@ -69,7 +69,13 @@ function teamAuthed(req: express.Request): boolean {
   const key = String(req.query.key ?? req.headers["x-admin-key"] ?? req.headers["x-analytics-token"] ?? "");
   if (TEAM_ADMIN_KEY && key === TEAM_ADMIN_KEY) return true;
   if (ANALYTICS_TOKEN && key === ANALYTICS_TOKEN) return true;
+  if (store.getWorkspaceByKey(key)) return true; // workspace admin key
   return !TEAM_ADMIN_KEY && !ANALYTICS_TOKEN;
+}
+/** Workspace whose admin key is on this request (null = superadmin/personal). */
+function workspaceFor(req: express.Request) {
+  const key = String(req.query.key ?? req.headers["x-admin-key"] ?? req.headers["x-analytics-token"] ?? "");
+  return store.getWorkspaceByKey(key);
 }
 
 // Trivial signed-cookie session: cookie value "<accountId>.<hmac>".
@@ -136,7 +142,7 @@ app.get("/auth/connect", (req, res) => {
   const state = randomBytes(16).toString("hex");
   const pkce = generatePkce();
   const source = connectSource(req);
-  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI, createdAt: now, source });
+  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI, createdAt: now, source, workspaceId: String(req.query.ws ?? "") || null });
   store.trackEvent({ sessionId: (req as any).analyticsSessionId, kind: "connect_click", path: "/auth/connect", source });
   const authorizeUrl = buildAuthorizeUrl({ code_challenge: pkce.code_challenge, state, redirect_uri: REDIRECT_URI });
   // JSON mode: the dashboard fetches this, opens the authorize URL in a NEW
@@ -208,6 +214,9 @@ app.post("/auth/callback", async (req, res) => {
       store.updateIdentity(existing.id, email, orgUuid, profile?.organizationName ?? null);
     } else if (profile) {
       store.updateIdentity(account.id, email, orgUuid, profile.organizationName);
+    }
+    if (flow.workspaceId && store.getWorkspace(flow.workspaceId)) {
+      store.setAccountWorkspace(account.id, flow.workspaceId);
     }
     res.setHeader("set-cookie", `cu_session=${sign(account.id)}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
     store.trackEvent({ sessionId: (req as any).analyticsSessionId, kind: "oauth_complete", path: "/auth/callback", source: flow.source ?? null, accountId: account.id });
@@ -342,6 +351,13 @@ app.post("/v1/rescue", async (req, res) => {
   if (!account) return res.status(401).json({ error: "not connected — pass ?key= or x-api-key" });
   const body = req.body;
   if (!body || !Array.isArray(body.messages)) return res.status(400).json({ error: "Anthropic Messages body required (model, messages, max_tokens)" });
+  // Plan gate: an expired team trial pauses rescue until the workspace is active.
+  if (account.workspace_id) {
+    const ws = store.getWorkspace(account.workspace_id);
+    if (ws && ws.plan !== "active" && Date.parse(ws.trial_ends_at) < Date.now()) {
+      return res.status(402).json({ error: "Team trial ended — add payment to keep rescuing ($4/seat/mo)", workspace: ws.name });
+    }
+  }
   try {
     const accessToken = await store.getValidAccessToken(account);
     const result = await rescueMessages({ access_token: accessToken, body });
@@ -415,7 +431,9 @@ app.post("/api/admin/import", (req, res) => {
 // /team (public/team.html) renders it, grouped by org_id.
 app.get("/api/team", (req, res) => {
   if (!teamAuthed(req)) return res.status(401).json({ error: "admin key required" });
-  const seats = store.listAccounts().map((a) => {
+  const ws = workspaceFor(req);
+  const accounts = ws ? store.listAccounts().filter((a) => a.workspace_id === ws.id) : store.listAccounts();
+  const seats = accounts.map((a) => {
     const snapshot = store.latestSnapshot(a.id);
     const health = getAccountHealth(a.id);
     return {
@@ -455,7 +473,45 @@ app.get("/api/team", (req, res) => {
         : null,
     };
   });
-  res.json({ seats, generated_at: new Date().toISOString() });
+  res.json({ seats, generated_at: new Date().toISOString(), workspace: ws ? { id: ws.id, name: ws.name, plan: ws.plan, trial_ends_at: ws.trial_ends_at } : null });
+});
+
+// ---- enterprise: workspaces, trials, pricing ----
+// Self-serve team signup: no card, 14-day trial, then $4/seat/mo.
+app.post("/teams/signup", (req, res) => {
+  const name = String(req.body?.name ?? "").trim().slice(0, 100);
+  const email = String(req.body?.admin_email ?? "").trim().slice(0, 200) || null;
+  if (!name) return res.status(400).json({ error: "workspace name required" });
+  const ws = store.createWorkspace(name, email);
+  res.json({
+    ok: true,
+    workspace_id: ws.id,
+    admin_key: ws.admin_key,
+    invite_url: `${BASE_URL}/join/${ws.id}`,
+    admin_url: `${BASE_URL}/team?key=${ws.admin_key}`,
+    trial_ends_at: ws.trial_ends_at,
+    price_per_seat_month: 4,
+  });
+});
+app.get("/join/:id", (req, res) => {
+  const ws = store.getWorkspace(String(req.params.id));
+  if (!ws) return res.status(404).send("Unknown invite link");
+  // Carry the workspace through the normal connect flow: /auth/connect?ws=<id>
+  res.redirect(302, `/auth/connect?ws=${encodeURIComponent(ws.id)}`);
+});
+app.get("/pricing", (_req, res) => res.sendFile(path.join(__dirname, "..", "..", "public", "pricing.html")));
+app.get("/api/team/billing", (req, res) => {
+  const ws = workspaceFor(req);
+  if (!ws) return res.status(400).json({ error: "workspace admin key required" });
+  const seats = store.listAccounts().filter((a) => a.workspace_id === ws.id).length;
+  res.json({
+    workspace: ws,
+    seats,
+    price_per_seat_month: 4,
+    monthly_total: seats * 4,
+    trial_days_left: Math.max(0, Math.ceil((Date.parse(ws.trial_ends_at) - Date.now()) / 86400_000)),
+    payment_link: process.env.STRIPE_TEAM_PAYMENT_LINK ?? null,
+  });
 });
 
 app.get("/terms", (_req, res) =>

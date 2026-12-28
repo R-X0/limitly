@@ -96,3 +96,17 @@ test("reconnect dedupes by org/email and rotates tokens in place", () => {
   assert.equal(store.listAccounts().length, 1);
   assert.equal(store.findByIdentity("other@x.com", "org-1")!.id, a.id); // org wins
 });
+
+test("workspaces: trial signup, seat attach, plan flip", () => {
+  const store = new Store(":memory:");
+  const ws = store.createWorkspace("Acme", "boss@acme.com");
+  assert.ok(ws.admin_key.startsWith("wk_"));
+  assert.equal(ws.plan, "trialing");
+  assert.equal(store.getWorkspaceByKey(ws.admin_key)!.id, ws.id);
+  const a = store.createAccount({ access_token: "a", refresh_token: "r" }, "x@acme.com", "org-1");
+  store.setAccountWorkspace(a.id, ws.id);
+  assert.equal(store.getAccount(a.id)!.workspace_id, ws.id);
+  store.setWorkspacePlan(ws.id, "active");
+  assert.equal(store.getWorkspace(ws.id)!.plan, "active");
+  assert.ok(Date.parse(ws.trial_ends_at) - Date.now() > 13 * 86400_000);
+});
