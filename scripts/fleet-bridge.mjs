@@ -54,12 +54,17 @@ if (process.env.DATABASE_URL) {
   const { Pool } = await import('pg');
   const { decryptToken, encryptToken, parseKey } = await import(new URL('../packages/core/dist/src/tokenCrypto.js', import.meta.url));
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  // SQLite ?-placeholders → PG $n, and SQLite INSERT OR IGNORE/REPLACE → ON CONFLICT.
+  const pgSql = (sql) => {
+    let i = 0;
+    return sql.replace(/\?/g, () => `$${++i}`);
+  };
   db = {
     exec: (sql) => pool.query(sql),
     prepare: (sql) => ({
-      all: async (...args) => (await pool.query(sql, args)).rows,
-      get: async (...args) => (await pool.query(sql, args)).rows[0],
-      run: async (...args) => pool.query(sql, args),
+      all: async (...args) => (await pool.query(pgSql(sql), args)).rows,
+      get: async (...args) => (await pool.query(pgSql(sql), args)).rows[0],
+      run: async (...args) => pool.query(pgSql(sql), args),
     }),
   };
   if (process.env.TOKEN_ENCRYPTION_KEY) {
@@ -133,9 +138,14 @@ await db.exec(`CREATE TABLE IF NOT EXISTS fleet_bridge_map (
 
 // Seed mappings from prod's FLEET_SYNC_MAP env ("limitlyId=fleetAccId,...") so
 // accounts already synced by the older deployment are never double-imported.
+const OR_IGNORE = process.env.DATABASE_URL ? "" : "OR IGNORE";
+const OR_REPLACE = process.env.DATABASE_URL ? "" : "OR REPLACE";
+const ON_CONFLICT_REPLACE = process.env.DATABASE_URL
+  ? "ON CONFLICT(limitly_id) DO UPDATE SET fleet_id=EXCLUDED.fleet_id"
+  : "";
 for (const pair of (process.env.FLEET_SYNC_MAP || '').split(',').filter(Boolean)) {
   const [lid, fid] = pair.split('=');
-  if (lid && fid) await db.prepare('INSERT OR IGNORE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(lid.trim(), fid.trim());
+  if (lid && fid) await db.prepare(`INSERT ${OR_IGNORE} INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?) ${process.env.DATABASE_URL ? "ON CONFLICT DO NOTHING" : ""}`).run(lid.trim(), fid.trim());
 }
 
 const expiryIso = (ms) => new Date(ms).toISOString();
@@ -173,7 +183,7 @@ async function importAccounts() {
       }
       const fleetId = json.id ?? existingId;
       if (status >= 200 && status < 300 && fleetId && json.ok !== false) {
-        await db.prepare('INSERT OR REPLACE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(a.id, fleetId);
+        await db.prepare(`INSERT ${OR_REPLACE} INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?) ${ON_CONFLICT_REPLACE}`).run(a.id, fleetId);
         console.log(`[import] ${name} → fleet ${fleetId}`);
         // The fleet's exchange SPENT our original refresh token; adopt the fleet's
         // current one right away so a limitly-side 401 refresh never uses the spent one.
