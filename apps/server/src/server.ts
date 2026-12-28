@@ -1279,7 +1279,7 @@ app.get("/privacy", (_req, res) =>
 // and downshift models until it succeeds. Auth = the seat's personal key (same
 // as the CLI) or the browser session. Response headers tell the story:
 // x-limitly-attempts, x-limitly-rescued, x-limitly-model.
-app.post("/v1/rescue", async (req, res) => {
+app.post(["/v1/rescue", "/v1/messages"], async (req, res) => {
   const account = await currentAccount(req, true);
   if (!account) return res.status(401).json({ error: "not connected — pass ?key= or x-api-key" });
   const body = req.body;

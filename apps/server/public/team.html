@@ -70,6 +70,15 @@ async function load() {
   const attention = data.seats.filter((s) => s.advice.some((a) => a.level === "bad")).length;
   $("#summary").textContent =
     `${data.seats.length} seats · ${orgs.size} orgs · ${idle} idle (spare capacity) · ${attention} needing attention · updated ${new Date(data.generated_at).toLocaleTimeString()}`;
+  // Rescue stats alongside: refusals retried into successes (the "Claude said no" counter).
+  fetch("/api/analytics" + (key ? `?key=${encodeURIComponent(key)}` : ""))
+    .then((r) => r.json())
+    .then((a) => {
+      if (a.rescue && a.rescue.requests > 0) {
+        $("#summary").textContent += ` · rescue: ${a.rescue.rescued}/${a.rescue.requests} rescued (${a.rescue.refusals} refusals)`;
+      }
+    })
+    .catch(() => {});
   $("#root").innerHTML = [...orgs.entries()].map(([org, seats]) => `
     <section class="org">
       <h2>${esc(org)} <span class="muted">${seats.length} seat${seats.length > 1 ? "s" : ""}</span></h2>
