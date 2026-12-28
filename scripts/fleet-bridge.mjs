@@ -38,11 +38,38 @@
  */
 // node:sqlite needs Node 22.5+; Railway's default Node 20 doesn't have it, so
 // fall back to better-sqlite3 (already a core dependency, same prepare/run API).
+// When DATABASE_URL is set (mac-latest Postgres store), read/write PG instead,
+// decrypting/encrypting tokens with the same key as the core Store.
 let DatabaseSync;
 try {
   ({ DatabaseSync } = await import('node:sqlite'));
 } catch {
   DatabaseSync = (await import('better-sqlite3')).default;
+}
+
+let db;
+let dec = (v) => v;
+let enc = (v) => v;
+if (process.env.DATABASE_URL) {
+  const { Pool } = await import('pg');
+  const { decryptToken, encryptToken, parseKey } = await import(new URL('../packages/core/dist/src/tokenCrypto.js', import.meta.url));
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  db = {
+    exec: (sql) => pool.query(sql),
+    prepare: (sql) => ({
+      all: async (...args) => (await pool.query(sql, args)).rows,
+      get: async (...args) => (await pool.query(sql, args)).rows[0],
+      run: async (...args) => pool.query(sql, args),
+    }),
+  };
+  if (process.env.TOKEN_ENCRYPTION_KEY) {
+    const key = parseKey(process.env.TOKEN_ENCRYPTION_KEY);
+    dec = (v) => (v ? decryptToken(v, key) : v);
+    enc = (v) => (v ? encryptToken(v, key) : v);
+  }
+} else {
+  const d = new DatabaseSync(process.env.LIMITLY_DB);
+  db = { exec: (sql) => d.exec(sql), prepare: (sql) => d.prepare(sql) };
 }
 
 const FLEET = process.env.FLEET_BASE_URL?.replace(/\/+$/, '');
@@ -98,8 +125,7 @@ async function anthropicRefresh(refreshToken) {
   return j;
 }
 
-const db = new DatabaseSync(DB_PATH);
-db.exec(`CREATE TABLE IF NOT EXISTS fleet_bridge_map (
+await db.exec(`CREATE TABLE IF NOT EXISTS fleet_bridge_map (
   limitly_id TEXT PRIMARY KEY,
   fleet_id TEXT NOT NULL,
   imported_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -109,18 +135,18 @@ db.exec(`CREATE TABLE IF NOT EXISTS fleet_bridge_map (
 // accounts already synced by the older deployment are never double-imported.
 for (const pair of (process.env.FLEET_SYNC_MAP || '').split(',').filter(Boolean)) {
   const [lid, fid] = pair.split('=');
-  if (lid && fid) db.prepare('INSERT OR IGNORE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(lid.trim(), fid.trim());
+  if (lid && fid) await db.prepare('INSERT OR IGNORE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(lid.trim(), fid.trim());
 }
 
 const expiryIso = (ms) => new Date(ms).toISOString();
-const setTokens = (id, access, refresh, expiresAtIso) => {
+const setTokens = async (id, access, refresh, expiresAtIso) => {
   if (DRY) return;
-  db.prepare('UPDATE accounts SET access_token=?, refresh_token=?, access_token_expires_at=? WHERE id=?')
-    .run(access, refresh, expiresAtIso, id);
+  await db.prepare('UPDATE accounts SET access_token=?, refresh_token=?, access_token_expires_at=? WHERE id=?')
+    .run(enc(access), enc(refresh), expiresAtIso, id);
 };
 
 async function importAccounts() {
-  const rows = db.prepare(
+  const rows = await db.prepare(
     `SELECT a.id, a.refresh_token, a.access_token, a.access_token_expires_at
      FROM accounts a LEFT JOIN fleet_bridge_map m ON m.limitly_id = a.id
      WHERE m.limitly_id IS NULL`).all();
@@ -132,8 +158,8 @@ async function importAccounts() {
         method: 'POST',
         body: {
           name, token_type: 'oauth',
-          refresh_token: a.refresh_token,
-          access_token: a.access_token,
+          refresh_token: dec(a.refresh_token),
+          access_token: dec(a.access_token),
           access_expires_at: a.access_token_expires_at,
         },
       });
@@ -147,13 +173,13 @@ async function importAccounts() {
       }
       const fleetId = json.id ?? existingId;
       if (status >= 200 && status < 300 && fleetId && json.ok !== false) {
-        db.prepare('INSERT OR REPLACE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(a.id, fleetId);
+        await db.prepare('INSERT OR REPLACE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(a.id, fleetId);
         console.log(`[import] ${name} → fleet ${fleetId}`);
         // The fleet's exchange SPENT our original refresh token; adopt the fleet's
         // current one right away so a limitly-side 401 refresh never uses the spent one.
         const tok = await fleet(`/api/accounts/${fleetId}/token`);
         if (tok.status === 200 && tok.json.token) {
-          db.prepare('UPDATE accounts SET refresh_token=? WHERE id=?').run(tok.json.token, a.id);
+          await db.prepare('UPDATE accounts SET refresh_token=? WHERE id=?').run(enc(tok.json.token), a.id);
         } else {
           console.error(`[import] ${name}: token readback ${tok.status} (next sync heals)`);
         }
@@ -168,7 +194,7 @@ async function importAccounts() {
 }
 
 async function syncOne(m) {
-  const a = db.prepare('SELECT id, refresh_token, access_token_expires_at FROM accounts WHERE id=?').get(m.limitly_id);
+  const a = await db.prepare('SELECT id, refresh_token, access_token_expires_at FROM accounts WHERE id=?').get(m.limitly_id);
   if (!a) return console.error(`[sync] ${m.limitly_id}: limitly row gone`);
 
   // 1. fleet's current refresh token (stock endpoint returns refreshToken for oauth rows)
@@ -177,15 +203,15 @@ async function syncOne(m) {
     return console.error(`[sync] ${m.limitly_id}: fleet token fetch ${t1.status}: ${t1.json.error || 'no token (archived? needs_reauth?)'}`);
   }
   // Adopt the fleet's refresh token whenever it drifted (fleet rotates on its own).
-  if (t1.json.token !== a.refresh_token && !DRY) {
-    db.prepare('UPDATE accounts SET refresh_token=? WHERE id=?').run(t1.json.token, m.limitly_id);
+  if (t1.json.token !== dec(a.refresh_token) && !DRY) {
+    await db.prepare('UPDATE accounts SET refresh_token=? WHERE id=?').run(enc(t1.json.token), m.limitly_id);
   }
   // Setup-token accounts (sk-ant-oat01-...): the fleet credential is ALREADY a
   // long-lived ACCESS token, not a refresh token. Using it in the refresh grant
   // returns invalid_grant. Just adopt it directly — no refresh dance needed.
   if (t1.json.token.startsWith('sk-ant-oat')) {
     const expiresAt = expiryIso(Date.now() + 180 * 86400_000);
-    setTokens(m.limitly_id, t1.json.token, t1.json.token, expiresAt);
+    await setTokens(m.limitly_id, t1.json.token, t1.json.token, expiresAt);
     console.log(`[sync] ${m.limitly_id}: adopted setup token (long-lived access token)`);
     return;
   }
@@ -199,15 +225,15 @@ async function syncOne(m) {
   try {
     fresh = await anthropicRefresh(t1.json.token);
   } catch (e) {
-    if (a.refresh_token && a.refresh_token !== t1.json.token) {
+    if (a.refresh_token && dec(a.refresh_token) !== t1.json.token) {
       console.error(`[sync] ${m.limitly_id}: fleet token spent (${e.message}), trying stored token`);
-      fresh = await anthropicRefresh(a.refresh_token);
+      fresh = await anthropicRefresh(dec(a.refresh_token));
     } else throw e;
   }
   // Persist IMMEDIATELY: a crash before the next steps must never lose the
   // only live refresh token.
   const expiresAt = expiryIso(Date.now() + (typeof fresh.expires_in === 'number' ? fresh.expires_in * 1000 : 3600_000));
-  setTokens(a.id, fresh.access_token, fresh.refresh_token, expiresAt);
+  await setTokens(a.id, fresh.access_token, fresh.refresh_token, expiresAt);
 
   // 3. hand the new refresh token back so the fleet stays the source of truth
   const rep = await fleet(`/api/accounts/${m.fleet_id}/replace-token`, {
@@ -222,12 +248,12 @@ async function syncOne(m) {
   const t2 = await fleet(`/api/accounts/${m.fleet_id}/token`);
   const finalRefresh = (t2.status === 200 && t2.json.token) || fresh.refresh_token;
   // 5. store: our access token from step 2 + the fleet's final refresh token
-  setTokens(a.id, fresh.access_token, finalRefresh, expiresAt);
+  await setTokens(a.id, fresh.access_token, finalRefresh, expiresAt);
   console.log(`[sync] ${m.limitly_id}: refreshed via fleet ${m.fleet_id}, access token expires ${expiresAt}`);
 }
 
 async function syncTokens() {
-  const rows = db.prepare('SELECT limitly_id, fleet_id FROM fleet_bridge_map').all();
+  const rows = await db.prepare('SELECT limitly_id, fleet_id FROM fleet_bridge_map').all();
   for (const m of rows) {
     try { await syncOne(m); } catch (e) { console.error(`[sync] ${m.limitly_id}:`, e.message || e); }
   }
