@@ -6,3 +6,4 @@ export * from "./db";
 export * from "./window";
 export * from "./profile";
 export * from "./advice";
+export * from "./rescue";

@@ -79,6 +79,27 @@ export class Store {
         message TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL DEFAULT (datetime('now')),
+        session_id TEXT,
+        kind TEXT NOT NULL,          -- pageview | connect_click | oauth_complete | seat_login | statusline | rescue
+        path TEXT,
+        source TEXT,                 -- utm_source / referrer host
+        account_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+      CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
+      CREATE TABLE IF NOT EXISTS rescue_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id TEXT NOT NULL,
+        ts TEXT NOT NULL DEFAULT (datetime('now')),
+        model_requested TEXT NOT NULL,
+        model_served TEXT NOT NULL,
+        attempts INTEGER NOT NULL,
+        rescued INTEGER NOT NULL,    -- 1 when a refusal was retried into a success
+        ok INTEGER NOT NULL
+      );
     `);
     // v2 columns on pre-existing DBs (CREATE TABLE IF NOT EXISTS doesn't alter).
     const cols = this.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>;
@@ -133,6 +154,47 @@ export class Store {
       if (source) this.db.prepare("UPDATE accounts SET source = COALESCE(source, ?) WHERE id = ?").run(source, id);
     });
     txn();
+  }
+
+  // ---- analytics + rescue logging ----
+
+  trackEvent(e: { sessionId?: string | null; kind: string; path?: string | null; source?: string | null; accountId?: string | null }): void {
+    this.db
+      .prepare("INSERT INTO events (session_id, kind, path, source, account_id) VALUES (?, ?, ?, ?, ?)")
+      .run(e.sessionId ?? null, e.kind, e.path ?? null, e.source ?? null, e.accountId ?? null);
+  }
+
+  logRescue(e: { accountId: string; modelRequested: string; modelServed: string; attempts: number; rescued: boolean; ok: boolean }): void {
+    this.db
+      .prepare("INSERT INTO rescue_events (account_id, model_requested, model_served, attempts, rescued, ok) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(e.accountId, e.modelRequested, e.modelServed, e.attempts, e.rescued ? 1 : 0, e.ok ? 1 : 0);
+  }
+
+  /** Funnel + traffic analytics for /api/analytics. */
+  analyticsSummary(days = 30): Record<string, unknown> {
+    const since = new Date(Date.now() - days * 86400_000).toISOString();
+    const q = (sql: string, ...args: unknown[]) => this.db.prepare(sql).all(...args);
+    const one = (sql: string, ...args: unknown[]) => this.db.prepare(sql).get(...args) as any;
+    return {
+      days,
+      since,
+      totalVisits: one("SELECT COUNT(*) AS n FROM events WHERE kind='pageview' AND ts>=?", since).n,
+      uniqueSessions: one("SELECT COUNT(DISTINCT session_id) AS n FROM events WHERE kind='pageview' AND ts>=?", since).n,
+      returningSessions: one(`SELECT COUNT(*) AS n FROM (
+          SELECT session_id, COUNT(DISTINCT substr(ts,1,10)) AS d FROM events
+          WHERE kind='pageview' AND ts>=? GROUP BY session_id HAVING d>1)`, since).n,
+      authenticatedUsers: one("SELECT COUNT(DISTINCT account_id) AS n FROM events WHERE kind='oauth_complete' AND ts>=?", since).n,
+      bySource: q(`SELECT COALESCE(source,'(direct)') AS source,
+          SUM(kind='pageview') AS visits,
+          SUM(kind='connect_click') AS connect_clicks,
+          SUM(kind='oauth_complete') AS oauth_completes
+        FROM events WHERE ts>=? GROUP BY source ORDER BY visits DESC LIMIT 20`, since),
+      daily: q(`SELECT substr(ts,1,10) AS date, COUNT(*) AS visits, COUNT(DISTINCT session_id) AS sessions
+        FROM events WHERE kind='pageview' AND ts>=? GROUP BY date ORDER BY date`, since),
+      rescue: one(`SELECT COUNT(*) AS requests, COALESCE(SUM(rescued),0) AS rescued,
+          COALESCE(SUM(ok),0) AS succeeded, COALESCE(SUM(attempts)-COUNT(*),0) AS refusals
+        FROM rescue_events WHERE ts>=?`, since),
+    };
   }
 
   /** Read-only public share token for one seat (created on first use). */

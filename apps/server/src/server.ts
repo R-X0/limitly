@@ -30,6 +30,7 @@ import {
   statusline,
   detectReset,
   startWindow,
+  rescueMessages,
   UsageFetchError,
 } from "@claude-usage/core";
 import type { RawUsage } from "@claude-usage/core";
@@ -85,7 +86,29 @@ function verify(cookie: string | undefined): string | null {
 }
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "4mb" }));
+
+// ---- analytics: anonymous session cookie + pageview tracking ----
+// Registered BEFORE express.static so the landing page (served statically at /)
+// is tracked too, not just explicit routes.
+app.use((req, res, next) => {
+  const rawCookies = req.headers.cookie ?? "";
+  let sid: string | null = null;
+  for (const part of rawCookies.split(";")) {
+    const [k, ...v] = part.trim().split("=");
+    if (k === "cu_sid") sid = v.join("=");
+  }
+  if (!sid) {
+    sid = randomBytes(12).toString("hex");
+    res.setHeader("set-cookie", `cu_sid=${sid}; Path=/; Max-Age=31536000; SameSite=Lax`);
+  }
+  (req as any).analyticsSessionId = sid;
+  if (req.method === "GET" && !req.path.startsWith("/api") && !/\.(js|css|png|svg|ico|map)$/.test(req.path)) {
+    store.trackEvent({ sessionId: sid, kind: "pageview", path: req.path, source: connectSource(req) });
+  }
+  next();
+});
+
 app.use(express.static(path.join(__dirname, "..", "..", "public")));
 app.use((req, _res, next) => {
   // cookie parsing without an extra dep
@@ -108,7 +131,9 @@ app.get("/auth/connect", (req, res) => {
   for (const [k, v] of pendingFlows) if (now - v.createdAt > FLOW_TTL_MS) pendingFlows.delete(k);
   const state = randomBytes(16).toString("hex");
   const pkce = generatePkce();
-  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI, createdAt: now, source: connectSource(req) });
+  const source = connectSource(req);
+  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI, createdAt: now, source });
+  store.trackEvent({ sessionId: (req as any).analyticsSessionId, kind: "connect_click", path: "/auth/connect", source });
   const authorizeUrl = buildAuthorizeUrl({ code_challenge: pkce.code_challenge, state, redirect_uri: REDIRECT_URI });
   // JSON mode: the dashboard fetches this, opens the authorize URL in a NEW
   // tab itself, and shows the paste-code form inline. HTML mode is the
@@ -118,22 +143,27 @@ app.get("/auth/connect", (req, res) => {
   }
   res.setHeader("content-type", "text/html");
   res.send(
-    `<html><head><title>Connect Claude</title></head>` +
-      `<body style="font-family:system-ui;max-width:48ch;margin:3rem auto">` +
-      `<h1>Connect Claude</h1>` +
-      `<p>A new tab should have opened asking you to authorize this app on claude.com.</p>` +
-      `<script>window.open(${JSON.stringify(authorizeUrl)}, "_blank", "noopener");</script>` +
-      `<noscript><p><a href="${authorizeUrl}">Open the authorization page</a> (opens in this tab; come back here afterwards).</p></noscript>` +
-      `<p>After you approve, that page shows an <strong>authorization code</strong>.` +
-      ` Paste it below (the part before any “#…” suffix is enough):</p>` +
-      `<form method="POST" action="/auth/callback">` +
-      `<input type="hidden" name="state" value="${state}">` +
-      `<input type="text" name="code" placeholder="paste the code shown on the authorization page" ` +
-      `style="width:100%;padding:0.5rem" autofocus autocomplete="off">` +
-      `<p><button type="submit">Submit code</button></p>` +
-      `</form>` +
-      `<p><a href="/">← back to dashboard</a></p>` +
-      `</body></html>`
+    `<html><head><title>Connect Claude — 30 seconds</title>
+     <meta name="viewport" content="width=device-width, initial-scale=1">
+     <style>body{font-family:system-ui;max-width:52ch;margin:3rem auto;padding:0 1rem;line-height:1.5}
+     input,button{font:inherit;padding:.6rem}button{cursor:pointer}.step{margin:.8rem 0}.muted{color:#888;font-size:.9em}</style></head>` +
+      `<body>
+      <h1>Connect Claude</h1>
+      <div class="step"><strong>1.</strong> A new tab just opened on <strong>claude.com</strong> (Anthropic's own page — we never see your password). Click <strong>Authorize</strong>.</div>
+      <div class="step"><strong>2.</strong> That tab shows an <strong>authorization code</strong> (a long string). Copy it.</div>
+      <div class="step"><strong>3.</strong> Paste it below and hit Connect — done.</div>
+      <script>window.open(${JSON.stringify(authorizeUrl)}, "_blank", "noopener");</script>
+      <noscript><p><a href="${authorizeUrl}">Open the authorization page</a> (opens in this tab; come back here afterwards).</p></noscript>
+      <p class="muted">Didn't open? <a href="${authorizeUrl}" target="_blank" rel="noopener">Open it again</a>.</p>
+      <form method="POST" action="/auth/callback">
+      <input type="hidden" name="state" value="${state}">
+      <input type="text" name="code" placeholder="paste the authorization code here"
+        style="width:100%;padding:0.5rem" autofocus autocomplete="off">
+      <p><button type="submit">Connect</button></p>
+      </form>
+      <p class="muted">Tip: pasting the whole code works, including anything after a #.
+      Already connected before? <a href="/login">Log in with your key</a> instead of reconnecting.</p>
+      </body></html>`
   );
 });
 
@@ -176,16 +206,34 @@ app.post("/auth/callback", async (req, res) => {
       store.updateIdentity(account.id, email, orgUuid, profile.organizationName);
     }
     res.setHeader("set-cookie", `cu_session=${sign(account.id)}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
+    store.trackEvent({ sessionId: (req as any).analyticsSessionId, kind: "oauth_complete", path: "/auth/callback", source: flow.source ?? null, accountId: account.id });
     if (req.query.format === "json") {
       // Dashboard inline flow: the page is already showing the paste form.
       return res.json({ ok: true, api_key: account.api_key, connected: true });
     }
-    // Also surface the API key once for CLI/statusline use.
+    // Activation page: the key + the one command that makes Limitly a habit
+    // (the statusline), not just a website you forget to revisit.
     res.setHeader("content-type", "text/html");
     res.send(
-      `<html><body><p>Connected! You can close the authorization tab.</p>` +
-        `<p>CLI / statusline key (save it): <code>${account.api_key}</code></p>` +
-        `<p><a href="/">Open dashboard</a></p></body></html>`
+      `<html><head><title>Connected!</title>
+       <meta name="viewport" content="width=device-width, initial-scale=1">
+       <style>body{font-family:system-ui;max-width:60ch;margin:3rem auto;padding:0 1rem;line-height:1.5}
+       pre{background:#0001;padding:.8rem;border-radius:8px;overflow-x:auto;font-size:.9em}
+       .muted{color:#888;font-size:.9em}</style></head>
+       <body>
+       <h1>You're connected 🎉</h1>
+       <p><a href="/">Open your dashboard</a></p>
+       <h2>Make it permanent: the statusline</h2>
+       <p>See your 5-hour window and weekly % right inside Claude Code, always. Run this once:</p>
+       <pre>npx claude-usage statusline</pre>
+       <p>Your personal key (save it — also your <a href="/login">login</a> for next time):</p>
+       <pre>${account.api_key}</pre>
+       <p>For the server mode, set these two and the statusline just works:</p>
+       <pre>export CLAUDE_USAGE_SERVER=${BASE_URL}
+export CLAUDE_USAGE_KEY=${account.api_key}</pre>
+       <p class="muted">Bonus: on your dashboard, set "Start my window at…" so your 5-hour clock
+       resets at the start of YOUR workday, and watch for the amber "use it or lose it" warning.</p>
+       </body></html>`
     );
   } catch (err) {
     res.status(502).send(`Token exchange failed: ${String(err)}`);
@@ -216,6 +264,7 @@ app.get("/api/me", (req, res) => {
   res.json({
     connected: true,
     display_name: account.display_name,
+    api_key: account.api_key,
     window_schedule_hour: account.window_schedule_hour,
     snapshot,
     health,
@@ -271,6 +320,7 @@ app.post("/api/poll", async (req, res) => {
 app.get("/api/statusline", async (req, res) => {
   const account = currentAccount(req);
   if (!account) return res.status(401).send("not connected");
+  store.trackEvent({ sessionId: (req as any).analyticsSessionId, kind: "statusline", path: "/api/statusline", accountId: account.id });
   const snapshot = store.latestSnapshot(account.id);
   if (!snapshot) return res.send("5h –");
   res.setHeader("content-type", "text/plain; charset=utf-8");
@@ -278,6 +328,42 @@ app.get("/api/statusline", async (req, res) => {
 });
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
+
+// ---- rescue endpoint: POST an Anthropic Messages body; on 429/overloaded we
+// log the refusal, retry, and downshift models until it succeeds. Auth = the
+// seat's personal key (same as the CLI). Response headers tell the story:
+// x-limitly-attempts, x-limitly-rescued, x-limitly-model.
+app.post("/v1/rescue", async (req, res) => {
+  const account = currentAccount(req);
+  if (!account) return res.status(401).json({ error: "not connected — pass ?key= or x-api-key" });
+  const body = req.body;
+  if (!body || !Array.isArray(body.messages)) return res.status(400).json({ error: "Anthropic Messages body required (model, messages, max_tokens)" });
+  try {
+    const accessToken = await store.getValidAccessToken(account);
+    const result = await rescueMessages({ access_token: accessToken, body });
+    store.logRescue({
+      accountId: account.id,
+      modelRequested: String(body.model ?? "claude-sonnet-4-6"),
+      modelServed: result.modelServed,
+      attempts: result.attempts.length,
+      rescued: result.rescued,
+      ok: result.ok,
+    });
+    res.setHeader("x-limitly-attempts", String(result.attempts.length));
+    res.setHeader("x-limitly-rescued", result.rescued ? "1" : "0");
+    res.setHeader("x-limitly-model", result.modelServed);
+    res.status(result.status || 200).json(result.body);
+  } catch (err) {
+    res.status(502).json({ error: String(err instanceof Error ? err.message : err) });
+  }
+});
+
+// ---- analytics dashboard (admin) ----
+app.get("/api/analytics", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "admin key required" });
+  const days = Math.min(90, Math.max(1, Number(req.query.days ?? 30)));
+  res.json(store.analyticsSummary(days));
+});
 
 // ---- team / company dashboard ----
 // One JSON payload for the whole company: every seat with its latest usage,
@@ -360,6 +446,7 @@ app.post("/api/seat-login", (req, res) => {
   const key = String(req.body?.api_key ?? "").trim();
   const account = key ? store.getAccountByKey(key) : null;
   if (!account) return res.status(401).json({ error: "unknown key — use the key shown when you connected" });
+  store.trackEvent({ sessionId: (req as any).analyticsSessionId, kind: "seat_login", path: "/api/seat-login", accountId: account.id });
   res.setHeader("set-cookie", `cu_session=${sign(account.id)}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
   res.json({ ok: true, account_id: account.id });
 });

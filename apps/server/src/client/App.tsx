@@ -19,6 +19,7 @@ interface Snapshot {
 }
 interface Me {
   connected: boolean;
+  api_key?: string;
   window_schedule_hour: number | null;
   snapshot: Snapshot | null;
   health?: { lastError: { kind: string; message: string; at: string } | null; lastSuccessAt: string | null };
@@ -162,6 +163,13 @@ export function App(): React.ReactElement {
             )}
           </>
         ) : null}
+      </section>
+
+      <section className="card">
+        <h2>Install the statusline</h2>
+        <p className="muted">See your 5-hour window and weekly % inside Claude Code, always — no need to revisit this page.</p>
+        <pre>{`export CLAUDE_USAGE_SERVER=${window.location.origin}\nexport CLAUDE_USAGE_KEY=${me.api_key ?? "…"}\nnpx claude-usage statusline`}</pre>
+        <p className="muted">Your personal key doubles as your <a href="/login">login</a> for next time.</p>
       </section>
 
       <section className="card">
