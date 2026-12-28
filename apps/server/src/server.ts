@@ -35,6 +35,7 @@ import {
 } from "@claude-usage/core";
 import type { RawUsage } from "@claude-usage/core";
 import { startSchedulers } from "./scheduler.js";
+import { spawn } from "node:child_process";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const DATABASE_PATH = process.env.DATABASE_PATH ?? path.join(process.cwd(), "data", "claude-usage.db");
@@ -61,11 +62,14 @@ function connectSource(req: express.Request): string | null {
 
 // Team dashboard admin key: when set, the multi-account/team endpoints require it
 // (?key= or x-admin-key header). When unset, preserve the original open behavior.
+// ANALYTICS_TOKEN (prod compatibility) is also accepted, incl. x-analytics-token.
 const TEAM_ADMIN_KEY = process.env.TEAM_ADMIN_KEY ?? "";
+const ANALYTICS_TOKEN = process.env.ANALYTICS_TOKEN ?? "";
 function teamAuthed(req: express.Request): boolean {
-  if (!TEAM_ADMIN_KEY) return true;
-  const key = String(req.query.key ?? req.headers["x-admin-key"] ?? "");
-  return key === TEAM_ADMIN_KEY;
+  const key = String(req.query.key ?? req.headers["x-admin-key"] ?? req.headers["x-analytics-token"] ?? "");
+  if (TEAM_ADMIN_KEY && key === TEAM_ADMIN_KEY) return true;
+  if (ANALYTICS_TOKEN && key === ANALYTICS_TOKEN) return true;
+  return !TEAM_ADMIN_KEY && !ANALYTICS_TOKEN;
 }
 
 // Trivial signed-cookie session: cookie value "<accountId>.<hmac>".
@@ -365,6 +369,38 @@ app.get("/api/analytics", (req, res) => {
   res.json(store.analyticsSummary(days));
 });
 
+// ---- prod-compatible admin endpoints (x-analytics-token accepted) ----
+app.get("/api/admin/accounts", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "analytics access denied" });
+  res.json({
+    accounts: store.listAccounts().map((a) => ({
+      id: a.id,
+      displayName: a.display_name,
+      createdAt: a.created_at,
+      tokenExpiresAt: a.access_token_expires_at,
+      identity: a.display_name ? { email_address: a.display_name, memberships: a.org_name ? [{ organization: { name: a.org_name } }] : [] } : null,
+      plan: {},
+      resets: null,
+      latestUsage: store.latestSnapshot(a.id),
+      source: a.source,
+    })),
+  });
+});
+app.get("/api/admin/users", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "analytics access denied" });
+  res.json({
+    users: store.listAccounts().map((a) => ({
+      id: a.id, email: a.display_name, createdAt: a.created_at,
+      lastSeen: store.latestSnapshot(a.id)?.fetchedAt ?? a.created_at, connected: true,
+    })),
+  });
+});
+// Full-fidelity backup (includes tokens) — use before every redeploy.
+app.get("/api/admin/export", (req, res) => {
+  if (!teamAuthed(req)) return res.status(401).json({ error: "analytics access denied" });
+  res.json({ exported_at: new Date().toISOString(), accounts: store.listAccounts() });
+});
+
 // ---- team / company dashboard ----
 // One JSON payload for the whole company: every seat with its latest usage,
 // health, per-model task categorization, and rule-based management advice.
@@ -529,5 +565,20 @@ if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`claude-usage web listening on ${BASE_URL} (db: ${DATABASE_PATH})`);
     startSchedulers(store, pollAccount);
+    // Optional fleet bridge in the same process tree (prod: FLEET_URL set).
+    // Imports new seats into the fleet and keeps tokens in sync, no cron needed.
+    if (process.env.FLEET_URL && process.env.FLEET_ADMIN_PASSWORD) {
+      const bridgePath = path.join(__dirname, "..", "..", "..", "..", "scripts", "fleet-bridge.mjs");
+      const child = spawn(process.execPath, [bridgePath, "--loop"], {
+        env: {
+          ...process.env,
+          FLEET_BASE_URL: process.env.FLEET_URL,
+          LIMITLY_DB: DATABASE_PATH,
+        },
+        stdio: "inherit",
+      });
+      child.on("error", (e) => console.error("[fleet-bridge] failed to start:", e));
+      console.log(`[fleet-bridge] running against ${process.env.FLEET_URL}`);
+    }
   });
 }

@@ -96,6 +96,13 @@ db.exec(`CREATE TABLE IF NOT EXISTS fleet_bridge_map (
   imported_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`);
 
+// Seed mappings from prod's FLEET_SYNC_MAP env ("limitlyId=fleetAccId,...") so
+// accounts already synced by the older deployment are never double-imported.
+for (const pair of (process.env.FLEET_SYNC_MAP || '').split(',').filter(Boolean)) {
+  const [lid, fid] = pair.split('=');
+  if (lid && fid) db.prepare('INSERT OR IGNORE INTO fleet_bridge_map (limitly_id, fleet_id) VALUES (?, ?)').run(lid.trim(), fid.trim());
+}
+
 const expiryIso = (ms) => new Date(ms).toISOString();
 const setTokens = (id, access, refresh, expiresAtIso) => {
   if (DRY) return;

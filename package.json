@@ -6,6 +6,7 @@
   "workspaces": ["packages/*", "apps/*"],
   "scripts": {
     "build": "npm run build -w @claude-usage/core && npm run build -w @claude-usage/server && npm run build -w @claude-usage/cli",
+    "start": "node apps/server/dist/src/server.js",
     "test": "npm run build -w @claude-usage/core && npm test -w @claude-usage/core",
     "typecheck": "tsc -b packages/core apps/server apps/cli"
   },
