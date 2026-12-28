@@ -26,6 +26,8 @@ export interface Account {
   access_token_expires_at: string | null;
   api_key: string;
   share_token: string | null;
+  /** Where this seat came from (utm_source / referrer host at connect). */
+  source: string | null;
   window_schedule_hour: number | null; // local hour (0-23) to fire the window-start ping
   window_fired_for: string | null; // date the ping last fired for
   created_at: string;
@@ -82,6 +84,7 @@ export class Store {
     const cols = this.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "org_name")) this.db.exec("ALTER TABLE accounts ADD COLUMN org_name TEXT");
     if (!cols.some((c) => c.name === "share_token")) this.db.exec("ALTER TABLE accounts ADD COLUMN share_token TEXT");
+    if (!cols.some((c) => c.name === "source")) this.db.exec("ALTER TABLE accounts ADD COLUMN source TEXT");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_share_token ON accounts(share_token) WHERE share_token IS NOT NULL");
   }
 
@@ -89,17 +92,17 @@ export class Store {
     this.db.close();
   }
 
-  createAccount(tokens: OAuthTokens, displayName: string | null, orgId: string | null): Account {
+  createAccount(tokens: OAuthTokens, displayName: string | null, orgId: string | null, source: string | null = null): Account {
     const id = randomBytes(8).toString("hex");
     const apiKey = randomBytes(24).toString("hex");
     const expiresAt = expiryIso(tokens);
 
     this.db
       .prepare(
-        `INSERT INTO accounts (id, org_id, display_name, access_token, refresh_token, access_token_expires_at, api_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO accounts (id, org_id, display_name, access_token, refresh_token, access_token_expires_at, api_key, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, orgId, displayName, tokens.access_token, tokens.refresh_token, expiresAt, apiKey);
+      .run(id, orgId, displayName, tokens.access_token, tokens.refresh_token, expiresAt, apiKey, source);
     return this.getAccount(id)!;
   }
 
@@ -108,6 +111,28 @@ export class Store {
     this.db
       .prepare(`UPDATE accounts SET display_name = COALESCE(?, display_name), org_id = COALESCE(?, org_id), org_name = COALESCE(?, org_name) WHERE id = ?`)
       .run(displayName, orgId, orgName, id);
+  }
+
+  /** Find an already-connected account by identity (org uuid first, then email). */
+  findByIdentity(email: string | null, orgId: string | null): Account | null {
+    if (orgId) {
+      const row = this.db.prepare("SELECT * FROM accounts WHERE org_id = ? ORDER BY created_at DESC LIMIT 1").get(orgId) as Account | undefined;
+      if (row) return row;
+    }
+    if (email) {
+      return (this.db.prepare("SELECT * FROM accounts WHERE display_name = ? ORDER BY created_at DESC LIMIT 1").get(email) as Account) ?? null;
+    }
+    return null;
+  }
+
+  /** Re-connect of an existing seat: rotate its tokens in place (keeps history,
+   *  share links, fleet mapping) instead of creating a duplicate row. */
+  reconnect(id: string, tokens: OAuthTokens, source: string | null = null): void {
+    const txn = this.db.transaction(() => {
+      this.swapTokens(id, tokens);
+      if (source) this.db.prepare("UPDATE accounts SET source = COALESCE(source, ?) WHERE id = ?").run(source, id);
+    });
+    txn();
   }
 
   /** Read-only public share token for one seat (created on first use). */

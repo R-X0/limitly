@@ -47,8 +47,16 @@ const store = new Store(DATABASE_PATH);
 
 // In-memory PKCE state (code_verifier ↔ state). Single-process is fine for v1.
 // Entries expire after 15 minutes so abandoned connects don't grow the map forever.
-const pendingFlows = new Map<string, { code_verifier: string; redirect_uri: string; createdAt: number }>();
+const pendingFlows = new Map<string, { code_verifier: string; redirect_uri: string; createdAt: number; source: string | null }>();
 const FLOW_TTL_MS = 15 * 60_000;
+
+/** Attribution for the connect flow: explicit ?utm_source= wins, else referrer host. */
+function connectSource(req: express.Request): string | null {
+  const utm = String(req.query.utm_source ?? "").trim();
+  if (utm) return utm.slice(0, 100);
+  const ref = String(req.headers.referer ?? "");
+  try { return ref ? new URL(ref).host.slice(0, 100) : null; } catch { return null; }
+}
 
 // Team dashboard admin key: when set, the multi-account/team endpoints require it
 // (?key= or x-admin-key header). When unset, preserve the original open behavior.
@@ -100,7 +108,7 @@ app.get("/auth/connect", (req, res) => {
   for (const [k, v] of pendingFlows) if (now - v.createdAt > FLOW_TTL_MS) pendingFlows.delete(k);
   const state = randomBytes(16).toString("hex");
   const pkce = generatePkce();
-  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI, createdAt: now });
+  pendingFlows.set(state, { code_verifier: pkce.code_verifier, redirect_uri: REDIRECT_URI, createdAt: now, source: connectSource(req) });
   const authorizeUrl = buildAuthorizeUrl({ code_challenge: pkce.code_challenge, state, redirect_uri: REDIRECT_URI });
   // JSON mode: the dashboard fetches this, opens the authorize URL in a NEW
   // tab itself, and shows the paste-code form inline. HTML mode is the
@@ -147,13 +155,26 @@ app.post("/auth/callback", async (req, res) => {
       state,
       redirect_uri: flow.redirect_uri,
     });
-    const account = store.createAccount(tokens, null, null);
-    // Best-effort identity: email + org uuid, so the team dashboard can group
-    // seats by company. Never blocks or breaks the connect flow on failure.
+    // Best-effort identity FIRST: email + org uuid let us dedupe reconnects and
+    // group seats by company. Never blocks or breaks the connect flow on failure.
+    let profile = null;
     try {
-      const profile = await fetchProfile({ access_token: tokens.access_token });
-      if (profile) store.updateIdentity(account.id, profile.email ?? profile.displayName, profile.organizationUuid, profile.organizationName);
+      profile = await fetchProfile({ access_token: tokens.access_token });
     } catch { /* identity is cosmetic */ }
+    const email = profile?.email ?? profile?.displayName ?? null;
+    const orgUuid = profile?.organizationUuid ?? null;
+
+    // Reconnect of an existing seat (same org or email) rotates tokens on the
+    // EXISTING row — no duplicate accounts, history/share links/fleet mapping
+    // all survive. This was the 9-rows-for-6-people problem in production.
+    const existing = store.findByIdentity(email, orgUuid);
+    const account = existing ?? store.createAccount(tokens, email, orgUuid, flow.source ?? null);
+    if (existing) {
+      store.reconnect(existing.id, tokens, flow.source ?? null);
+      store.updateIdentity(existing.id, email, orgUuid, profile?.organizationName ?? null);
+    } else if (profile) {
+      store.updateIdentity(account.id, email, orgUuid, profile.organizationName);
+    }
     res.setHeader("set-cookie", `cu_session=${sign(account.id)}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
     if (req.query.format === "json") {
       // Dashboard inline flow: the page is already showing the paste form.
@@ -272,6 +293,7 @@ app.get("/api/team", (req, res) => {
       display_name: a.display_name,
       org_id: a.org_id,
       org_name: a.org_name,
+      source: a.source,
       share_token: a.share_token,
       connected_at: a.created_at,
       window_schedule_hour: a.window_schedule_hour,

@@ -81,3 +81,18 @@ test("snapshot pruning drops rows older than 35 days", () => {
   const raw = (store as any).db.prepare("SELECT COUNT(*) AS n FROM usage_snapshots WHERE account_id = ?").get(acc.id);
   assert.equal(raw.n, 1);
 });
+
+test("reconnect dedupes by org/email and rotates tokens in place", () => {
+  const store = new Store(":memory:");
+  const a = store.createAccount({ access_token: "a1", refresh_token: "r1" }, "x@acme.com", "org-1", "reddit");
+  store.ensureShareToken(a.id);
+  const found = store.findByIdentity("x@acme.com", "org-1");
+  assert.equal(found!.id, a.id);
+  store.reconnect(a.id, { access_token: "a2", refresh_token: "r2" });
+  const after = store.getAccount(a.id)!;
+  assert.equal(after.access_token, "a2");
+  assert.equal(after.share_token, store.getAccountByShareToken(after.share_token!)!.share_token);
+  assert.equal(after.source, "reddit");
+  assert.equal(store.listAccounts().length, 1);
+  assert.equal(store.findByIdentity("other@x.com", "org-1")!.id, a.id); // org wins
+});
