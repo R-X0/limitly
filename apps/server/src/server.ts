@@ -1294,8 +1294,14 @@ app.post(["/v1/rescue", "/v1/messages"], async (req, res) => {
     }
   }
   try {
-    const accessToken = await store.getValidAccessToken(account);
-    const result = await rescueMessages({ access_token: accessToken, body });
+    let accessToken = await store.getValidAccessToken(account);
+    let result = await rescueMessages({ access_token: accessToken, body });
+    // A revoked/expired access token isn't terminal: force one refresh and
+    // retry once before giving up (this was the recurring 401-revoked flake).
+    if (result.status === 401) {
+      accessToken = await store.forceRefreshToken(account);
+      result = await rescueMessages({ access_token: accessToken, body });
+    }
     await store.logRescue({
       accountId: account.id,
       modelRequested: String(body.model ?? "claude-sonnet-4-6"),
